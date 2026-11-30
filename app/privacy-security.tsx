@@ -23,6 +23,7 @@ import {
 } from "lucide-react-native";
 import { router } from "expo-router";
 import { useAuth } from "@/contexts/AuthContext";
+import { setStoredTokens } from "@/services/AuthTokenManager";
 
 import { API_BASE_URL } from "../constants/api";
 
@@ -84,6 +85,12 @@ export default function PrivacySecurity() {
       const result = await response.json();
 
       if (result.success) {
+        // The change revoked every refresh token, this device's included. Keep
+        // this device signed in with the fresh session the backend returned
+        // (older backends return no data, which leaves the tokens untouched).
+        if (result.data?.token && result.data?.refresh_token) {
+          await setStoredTokens(result.data.token, result.data.refresh_token);
+        }
         setSuccessMessage("Password changed successfully!");
         setCurrentPassword("");
         setNewPassword("");
