@@ -156,6 +156,12 @@ const TTL = {
 // most once per flush cycle (~15 min / on reconnect / on foreground).
 const MAX_4XX_RETRIES = 5;
 const MAX_5XX_RETRIES = 50;
+/**
+ * Passes one drain makes over the queue. A pass only picks up items added
+ * since the last one (follow-ups such as a photo's link), so this is a guard
+ * against a runaway producer, not a retry count.
+ */
+const MAX_FLUSH_PASSES = 5;
 
 // ─── Shared apiFetch helper ───────────────────────────────────────────────────
 
@@ -203,6 +209,8 @@ class SyncEngineImpl implements SyncEngine {
   private syncPromise: Promise<void> | null = null;
   /** In-flight queue flush — shared so two flushes never replay the same items. */
   private flushPromise: Promise<void> | null = null;
+  /** A flush was asked for while one was running — run again when it ends. */
+  private flushRequested = false;
   /** Chiller readings whose current state was pushed in the running flush. */
   private chillerStatePushedThisFlush = new Set<string>();
   /** Open entry screens holding off domain pulls (see holdPulls). */
@@ -960,11 +968,11 @@ class SyncEngineImpl implements SyncEngine {
    * server (e.g. reconciling an optimistic check-in id before check-out).
    */
   async flushQueue(): Promise<void> {
-    // Piggy-back on an in-flight syncNow() if there is one — its first step is
-    // _flushQueue, so by the time it resolves the queue is drained.
+    // Let a running sync finish first (its flush step and ours must not
+    // overlap), then flush anyway: the sync's flush may have read the queue
+    // before the caller's item was added. With nothing new this is one read.
     if (this.syncPromise) {
-      await this.syncPromise;
-      return;
+      await this.syncPromise.catch(() => {});
     }
     await this._flushQueue();
     await this.refreshQueueCounts();
@@ -1149,20 +1157,55 @@ class SyncEngineImpl implements SyncEngine {
 
   // ── Queue flush ───────────────────────────────────────────────────────────
 
+  /**
+   * Single-flight queue drain. Two flushes must never run side by side (they
+   * would send the same items twice), so a request made while one is running
+   * joins it — but that run read its item list before the request, so the
+   * request also marks `flushRequested` and the run goes round again. Without
+   * this a photo queued during a sync waited for the next foreground or the
+   * 15-minute timer (a PM's photos took 23–46 minutes to reach the server).
+   *
+   * `flushPromise` is cleared inside the run, in the same synchronous step as
+   * the last `flushRequested` check, so no request can slip in between.
+   */
   private _flushQueue(): Promise<void> {
-    // Single-flight: screens now kick a flush right after queueing a photo, so
-    // a flush can be requested while a sync's flush is mid-way. Running both
-    // would upload/PUT the same queue items twice.
-    if (this.flushPromise) return this.flushPromise;
-    this.flushPromise = this._flushQueueOnce().finally(() => {
-      this.flushPromise = null;
-    });
+    if (this.flushPromise) {
+      this.flushRequested = true;
+      return this.flushPromise;
+    }
+    const run = async () => {
+      try {
+        do {
+          this.flushRequested = false;
+          await this._drainQueue();
+        } while (this.flushRequested && !this.cancelRequested);
+      } finally {
+        this.flushPromise = null;
+      }
+    };
+    this.flushPromise = run();
     return this.flushPromise;
   }
 
-  private async _flushQueueOnce(): Promise<void> {
-    const items = await cacheManager.getQueue();
-    if (items.length === 0) return;
+  /**
+   * Send everything that is waiting, including items added while sending —
+   * e.g. the "save the uploaded photo's link" update an upload queues, which
+   * otherwise waited for the next flush. Each item is tried at most once per
+   * drain, so a failing item can't spin; it is retried on the next flush.
+   */
+  private async _drainQueue(): Promise<void> {
+    const attempted = new Set<string>();
+    for (let pass = 0; pass < MAX_FLUSH_PASSES && !this.cancelRequested; pass++) {
+      const sent = await this._flushQueueOnce(attempted);
+      if (sent === 0) return;
+    }
+  }
+
+  /** One pass over the pending items not yet tried in this drain; returns how many it tried. */
+  private async _flushQueueOnce(attempted: Set<string> = new Set()): Promise<number> {
+    const items = (await cacheManager.getQueue()).filter((it) => !attempted.has(it.id));
+    if (items.length === 0) return 0;
+    for (const it of items) attempted.add(it.id);
     this.chillerStatePushedThisFlush.clear();
     this.siteLogStatePushedThisFlush.clear();
 
@@ -1195,12 +1238,16 @@ class SyncEngineImpl implements SyncEngine {
             }),
           );
         }
-        logger.warn("SyncEngine: item moved to dead_letter", {
+        // Error level so it reaches the server's log (warnings stay on the
+        // phone in production): a change the phone gave up on must be
+        // visible to support. Ids and the error only — never the payload.
+        logger.error("SyncEngine: item moved to dead_letter", {
           module: "SYNC_ENGINE",
           id: item.id,
           entity_type: item.entity_type,
           retry_count: item.retry_count,
           transient_retry_count: item.transient_retry_count,
+          last_error: item.last_error?.slice(0, 300) ?? null,
         });
         continue;
       }
@@ -1271,6 +1318,7 @@ class SyncEngineImpl implements SyncEngine {
 
     // Refresh pending + failed counts after flush
     await this.refreshQueueCounts();
+    return items.length;
   }
 
   private async _processQueueItem(item: {
@@ -1837,6 +1885,18 @@ class SyncEngineImpl implements SyncEngine {
       if (this.intervalHandle !== null) {
         clearInterval(this.intervalHandle);
         this.intervalHandle = null;
+      }
+      // Leaving the app is the moment unsent work is most likely to be
+      // stranded (complete a PM, lock the phone). Send it now: Android keeps
+      // the process running for a while after backgrounding, which is usually
+      // enough. If the app is closed first, the background task sends it.
+      if (nextState === "background" && this._status.connected && this.userId) {
+        this.flushQueue().catch((e) =>
+          logger.warn("SyncEngine: send-on-background failed", {
+            module: "SYNC_ENGINE",
+            error: e,
+          }),
+        );
       }
     }
   }

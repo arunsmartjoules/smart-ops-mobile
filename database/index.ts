@@ -319,6 +319,7 @@ function init(): boolean {
         CREATE TABLE IF NOT EXISTS attachment_queue (
           id TEXT PRIMARY KEY,
           local_uri TEXT NOT NULL,
+          source_uri TEXT,
           bucket_name TEXT NOT NULL,
           remote_path TEXT NOT NULL,
           related_entity_type TEXT NOT NULL,
@@ -390,6 +391,12 @@ function init(): boolean {
       "ALTER TABLE pm_checklist_items ADD COLUMN readings_mandatory INTEGER",
       "ALTER TABLE offline_queue ADD COLUMN transient_retry_count INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE user_sites ADD COLUMN project_type TEXT",
+      "ALTER TABLE attachment_queue ADD COLUMN source_uri TEXT",
+      // Here, not in the CREATE block: on an existing install the column only
+      // exists after the ALTER above, and a failing statement there would
+      // abort the whole schema batch.
+      "CREATE INDEX IF NOT EXISTS idx_attachment_queue_local_uri ON attachment_queue (local_uri)",
+      "CREATE INDEX IF NOT EXISTS idx_attachment_queue_source_uri ON attachment_queue (source_uri)",
     ];
 
     for (const migration of columnMigrations) {

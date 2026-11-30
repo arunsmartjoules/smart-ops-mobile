@@ -338,6 +338,8 @@ export const attendanceLogs = sqliteTable("attendance_logs", {
 export const attachmentQueue = sqliteTable("attachment_queue", {
   id: text("id").primaryKey(),
   local_uri: text("local_uri").notNull(),
+  // Path the photo was queued from (camera/picker cache), for de-duplication.
+  source_uri: text("source_uri"),
   bucket_name: text("bucket_name").notNull(),
   remote_path: text("remote_path").notNull(),
   related_entity_type: text("related_entity_type").notNull(), // "site_log" | "chiller_reading" | "pm_response" | "pm_instance" | "ticket_line_item"
