@@ -33,6 +33,9 @@ export default function ForgotPassword() {
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(CODE_TTL_SECONDS);
+  // False when the user arrived with a code an admin had emailed: we don't
+  // know when it was sent, so no countdown is shown.
+  const [codeSentHere, setCodeSentHere] = useState(true);
 
   const t = useAuthTokens();
   const { sendPasswordResetCode, resetPasswordWithCode } = useAuth();
@@ -50,8 +53,9 @@ export default function ForgotPassword() {
     };
   }, [step]);
 
-  const timerLabel =
-    secondsLeft <= 0
+  const timerLabel = !codeSentHere
+    ? "Use the code from your email"
+    : secondsLeft <= 0
       ? "Code expired"
       : `Expires in ${String(Math.floor(secondsLeft / 60)).padStart(2, "0")}:${String(
           secondsLeft % 60,
@@ -68,6 +72,7 @@ export default function ForgotPassword() {
         return;
       }
       setSecondsLeft(CODE_TTL_SECONDS);
+      setCodeSentHere(true);
       // The backend sends a 6-digit code, not a link — go straight to entry.
       setStep("code");
     },
@@ -151,6 +156,28 @@ export default function ForgotPassword() {
           disabled={!isEmailValid(email)}
           onPress={() => requestCode("send")}
         />
+
+        {/* An admin-started reset emails a code with this screen never opened;
+            "Send code" would replace it, so skip straight to entering it. */}
+        <Pressable
+          onPress={() => {
+            setCodeSentHere(false);
+            setStep("code");
+          }}
+          disabled={!isEmailValid(email) || loading}
+          hitSlop={10}
+          accessibilityRole="button"
+          style={styles.haveCode}
+        >
+          <Text
+            style={[
+              styles.inlineLink,
+              { color: t.accent, opacity: isEmailValid(email) ? 1 : 0.4 },
+            ]}
+          >
+            I already have a code
+          </Text>
+        </Pressable>
       </AuthScreen>
     );
   }
@@ -178,7 +205,7 @@ export default function ForgotPassword() {
 
         <AuthTitle style={{ marginBottom: 12 }}>Enter code</AuthTitle>
         <View style={{ marginBottom: 4 }}>
-          <AuthSubtitle>Sent to</AuthSubtitle>
+          <AuthSubtitle>{codeSentHere ? "Sent to" : "Code for"}</AuthSubtitle>
         </View>
 
         <View style={styles.sentToRow}>
@@ -291,6 +318,7 @@ const styles = StyleSheet.create({
   },
   sentToEmail: { flex: 1, fontSize: 14, fontWeight: "600" },
   inlineLink: { fontSize: 13, fontWeight: "500" },
+  haveCode: { alignSelf: "center", marginTop: 20, paddingVertical: 6 },
   timerRow: {
     flexDirection: "row",
     alignItems: "center",
