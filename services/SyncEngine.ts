@@ -304,6 +304,7 @@ class SyncEngineImpl implements SyncEngine {
               after_temp: t.after_temp ?? null,
               sla: t.sla ?? null,
               sla_due_at: slaDueToMs(t.sla_due_at),
+              resume_status: t.resume_status ?? null,
               area: t.area_asset || t.location || "",
               assigned_to: t.assigned_to || "",
               created_by: t.created_user || "",

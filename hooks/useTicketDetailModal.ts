@@ -22,8 +22,11 @@ import {
 import type { NoAccessSignoff } from "@/components/tickets/NoAccessSignSheet";
 import { type SelectOption } from "@/components/SearchableSelect";
 import logger from "@/utils/logger";
+import { isResumeToOpen, resumeStatusOnTicket, resumeTargetFor } from "@/utils/ticketResume";
 
 const getDefaultUpdateStatus = (ticket: Ticket) => {
+  // A No Access ticket's only way forward is Resume, back to where it came from.
+  if (ticket.status === NO_ACCESS_STATUS) return resumeTargetFor(ticket);
   if (ticket.status === "Open") return "Inprogress";
   if (ticket.status === "Inprogress") return "Resolved";
   return ticket.status;
@@ -262,6 +265,7 @@ export function useTicketDetailModal(params: {
       const optimisticTicket = {
         ...selectedTicket,
         ...payload,
+        resume_status: resumeStatusOnTicket(selectedTicket, updateStatus),
         responded_at:
           updateStatus === "Inprogress" || updateStatus === "Resolved"
             ? selectedTicket.responded_at || nowIso
@@ -287,7 +291,7 @@ export function useTicketDetailModal(params: {
       const queuedOffline =
         !apiConfirmed && (res.isNetworkError === true || res.queued === true);
 
-      if (apiConfirmed) {
+      if (apiConfirmed && !isResumeToOpen(selectedTicket.status, updateStatus)) {
         WhatsAppService.sendStatusUpdate(
           optimisticTicket,
           updateStatus,

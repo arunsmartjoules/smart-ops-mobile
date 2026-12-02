@@ -63,6 +63,7 @@ function init(): boolean {
           closed_at REAL,
           sla TEXT,
           sla_due_at REAL,
+          resume_status TEXT,
           created_at REAL NOT NULL,
           updated_at REAL NOT NULL
         );
@@ -377,6 +378,7 @@ function init(): boolean {
       "ALTER TABLE tickets ADD COLUMN closed_at REAL",
       "ALTER TABLE tickets ADD COLUMN sla TEXT",
       "ALTER TABLE tickets ADD COLUMN sla_due_at REAL",
+      "ALTER TABLE tickets ADD COLUMN resume_status TEXT",
       "ALTER TABLE pm_instances ADD COLUMN completed_on REAL",
       "ALTER TABLE pm_instances ADD COLUMN instance_id TEXT",
       "ALTER TABLE pm_instances ADD COLUMN design_cfm REAL",

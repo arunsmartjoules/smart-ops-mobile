@@ -31,6 +31,8 @@ export const tickets = sqliteTable("tickets", {
   sla: text("sla"),
   /** Next SLA deadline (epoch ms) while a clock is still running. */
   sla_due_at: real("sla_due_at"),
+  /** Where Resume puts a No Access ticket back: "Open" | "Inprogress". Null in any other status. */
+  resume_status: text("resume_status"),
   created_at: real("created_at").notNull(),
   updated_at: real("updated_at").notNull(),
 });
