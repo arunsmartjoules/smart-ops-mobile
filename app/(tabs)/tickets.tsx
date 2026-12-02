@@ -1442,6 +1442,7 @@ export default function Tickets() {
               client_signature: signoff.client_signature,
             }
           : payload,
+        { respondedAt: selectedTicket.responded_at },
       );
 
       const apiConfirmed = res.success === true;

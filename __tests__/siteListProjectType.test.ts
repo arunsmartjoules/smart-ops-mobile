@@ -175,4 +175,11 @@ describe("getUserSites(userId, 'JouleCool') never lists a JoulePays site", () =>
     const sites = await AttendanceService.getUserSites("u5", "JouleCool");
     expect(sites.map((s) => s.site_code)).toEqual(["JCL-KIMS"]);
   });
+
+  it("online counts a server site with no project_type as JouleCool, like offline", async () => {
+    mockOnline = true;
+    mockApiFetch.mockResolvedValue(okResponse([KIMS, APOLLO, OLD]));
+    const sites = await AttendanceService.getUserSites("u5", "JouleCool");
+    expect(sites.map((s) => s.site_code)).toEqual(["JCL-KIMS", "JCL-OLD"]);
+  });
 });

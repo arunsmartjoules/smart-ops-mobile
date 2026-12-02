@@ -20,6 +20,17 @@ import { API_BASE_URL } from "../constants/api";
 
 const BACKEND_URL = API_BASE_URL;
 
+/**
+ * What the screen knows about a ticket that the local `tickets` table doesn't
+ * hold. Used only for the local write, never sent to the server. `respondedAt`
+ * decides where Resume goes for a ticket entering No Access from a status
+ * other than Open/In progress (legacy Waiting or Hold), the same way the server
+ * decides it (see deriveResumeStatus).
+ */
+export interface TicketLocalContext {
+  respondedAt?: string | null;
+}
+
 const parseCreatedAtMs = (value: unknown) => {
   if (typeof value === "number") return value;
   if (typeof value === "string") {
@@ -393,7 +404,12 @@ export const TicketsService = {
    * Update ticket status and remarks
    * Updates both the offline queue AND the local ticket via Drizzle/SQLite
    */
-  async updateStatus(id: string, status: string, remarks?: string) {
+  async updateStatus(
+    id: string,
+    status: string,
+    remarks?: string,
+    local: TicketLocalContext = {},
+  ) {
     try {
       let serverId = id;
 
@@ -410,7 +426,7 @@ export const TicketsService = {
 
         const updateFields: Record<string, any> = { status };
         if (remarks !== undefined) updateFields.description = remarks;
-        const resume = resumeStatusAfterChange(localTicket.status, status);
+        const resume = resumeStatusAfterChange(localTicket.status, status, local.respondedAt);
         if (resume !== undefined) updateFields.resume_status = resume;
 
         await db
@@ -468,7 +484,7 @@ export const TicketsService = {
    * Update ticket details (Area/Asset, Category, Status)
    * Updates both the offline queue AND the local ticket via Drizzle/SQLite
    */
-  async updateTicket(id: string, data: any) {
+  async updateTicket(id: string, data: any, local: TicketLocalContext = {}) {
     try {
       let serverId = id;
 
@@ -486,7 +502,11 @@ export const TicketsService = {
         if (data.status !== undefined) {
           updateFields.status = data.status;
           // Entering No Access remembers where Resume goes back to; leaving clears it.
-          const resume = resumeStatusAfterChange(localTicket.status, data.status);
+          const resume = resumeStatusAfterChange(
+            localTicket.status,
+            data.status,
+            data.responded_at ?? local.respondedAt,
+          );
           if (resume !== undefined) updateFields.resume_status = resume;
         }
         if (data.internal_remarks !== undefined) updateFields.description = data.internal_remarks;

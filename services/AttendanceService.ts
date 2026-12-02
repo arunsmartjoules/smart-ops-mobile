@@ -441,10 +441,9 @@ export const AttendanceService = {
 
     const mappedSitesResult = await apiFetch(`/api/site-users/user/${userId}`);
     if (mappedSitesResult.success && Array.isArray(mappedSitesResult.data)) {
-      const rawSites = projectType
-        ? mappedSitesResult.data.filter((r: any) => r.project_type === projectType)
-        : mappedSitesResult.data;
-      const mappedSites = normalizeSites(rawSites);
+      // Same rule as the cached list, so a site with no project_type shows
+      // online and offline alike.
+      const mappedSites = normalizeSites(mappedSitesResult.data.filter(matchesProjectType));
       if (mappedSites.length > 0) {
         logger.debug("Loaded mapped sites from site-users", {
           module: "ATTENDANCE_SERVICE",
