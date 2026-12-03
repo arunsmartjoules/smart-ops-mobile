@@ -299,7 +299,9 @@ function DgForm({ view, category, siteCode }: { view: TrendDayView; category: Tr
                 label={s.litresAuto != null ? "Diesel used, calculated" : "Diesel used"}
                 hint={`${s.block.name}, diesel used in litres`}
                 unit="L"
-                value={s.form.litres || (s.litresAuto != null ? String(s.litresAuto) : "")}
+                // The worked out side is shown beside the typed value, never as it: typing replaces it.
+                value={s.form.litres}
+                calculated={s.litresAuto != null ? String(s.litresAuto) : undefined}
                 onChangeText={(v) => edit(s.block.block_id, { litres: v })}
                 onBlur={() => setTouched(true)}
                 muted={!s.form.litres && s.litresAuto != null}
@@ -309,7 +311,8 @@ function DgForm({ view, category, siteCode }: { view: TrendDayView; category: Tr
                 label={s.unitsAuto != null ? "Units generated, calculated" : "Units generated"}
                 hint={`${s.block.name}, units generated`}
                 unit={category.unit}
-                value={s.form.units || (s.unitsAuto != null ? String(s.unitsAuto) : "")}
+                value={s.form.units}
+                calculated={s.unitsAuto != null ? String(s.unitsAuto) : undefined}
                 onChangeText={(v) => edit(s.block.block_id, { units: v })}
                 onBlur={() => setTouched(true)}
                 muted={!s.form.units && s.unitsAuto != null}

@@ -24,7 +24,10 @@ import {
   toneColor,
   useTrendParams,
 } from "@/components/trend/TrendKit";
+import { useAuth } from "@/contexts/AuthContext";
+import { electricityUnit } from "@/services/JoulePaysHomeService";
 import TrendSheetService from "@/services/TrendSheetService";
+import { useTrendSites } from "@/services/TrendSheetSites";
 import { istTodayString } from "@/utils/istDate";
 import {
   addDaysYmd,
@@ -57,6 +60,10 @@ export default function TrendMonth() {
   const t = useJoTheme();
   const params = useTrendParams("/trend-month");
   const siteCode = params.siteCode ?? null;
+  const { user } = useAuth();
+  const { sites } = useTrendSites(user?.user_id || user?.id);
+  // The site's own Electricity unit (kVAh or kWh); none rather than a wrong one until the list is read.
+  const unit = electricityUnit(sites.find((s) => s.site_code === siteCode)?.categories);
   const today = istTodayString();
   const thisMonth = today.slice(0, 7);
   const [month, setMonth] = useState(() => (isMonth(params.month) ? params.month : thisMonth));
@@ -154,7 +161,7 @@ export default function TrendMonth() {
             action={{ label: "Try again", onPress: retry }}
           />
         ) : (
-          <MonthBody data={data} today={today} siteCode={siteCode} />
+          <MonthBody data={data} today={today} siteCode={siteCode} unit={unit} />
         )}
       </ScrollView>
     </JoPage>
@@ -167,7 +174,17 @@ function isCalendarMonth(data: TrendDayList, month: string): boolean {
   return data.from === `${month}-01` && data.to === lastDay;
 }
 
-function MonthBody({ data, today, siteCode }: { data: TrendDayList; today: string; siteCode: string }) {
+function MonthBody({
+  data,
+  today,
+  siteCode,
+  unit,
+}: {
+  data: TrendDayList;
+  today: string;
+  siteCode: string;
+  unit: string | null;
+}) {
   const t = useJoTheme();
   const { summary } = data;
   const tone = toneOf(summary.saving, summary.saving_pct, summary.target_pct);
@@ -187,7 +204,7 @@ function MonthBody({ data, today, siteCode }: { data: TrendDayList; today: strin
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
             <Text style={[f.d(36, -0.02), num, { color }]}>{formatPct(summary.saving_pct)}</Text>
             <Text style={[f.t(16, 500), num, { color: t.ink, flexShrink: 1 }]} numberOfLines={1}>
-              {`${formatIndian(summary.saving)} kWh`}
+              {`${formatIndian(summary.saving)}${unit ? ` ${unit}` : ""}`}
             </Text>
           </View>
         )}

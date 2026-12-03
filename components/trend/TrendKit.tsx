@@ -124,10 +124,26 @@ export type TrendDayStatus =
 export interface TrendDayState {
   view: TrendDayView | null;
   status: TrendDayStatus;
+  /**
+   * Why the day could not be loaded. With a `view` it is the server's reason
+   * the phone's copy could not be refreshed (the server is failing for now);
+   * never set for a missing connection, which is `stale`.
+   */
   error: string | null;
   /** Showing the cached day because the last refresh did not reach the server. */
   stale: boolean;
   reload: () => Promise<void>;
+}
+
+/**
+ * Answers that say nothing about the day itself: the server is failing or
+ * busy, the session needs renewing, or the app needs updating (the same set
+ * TrendSheetService.replaySave keeps a save pending for). The phone's copy
+ * stays usable. Any other refusal (no access, site not set up, bad date) is
+ * shown as an error instead of the copy.
+ */
+function isServerTrouble(status: number | null): boolean {
+  return status !== null && (status >= 500 || [401, 408, 426, 429].includes(status));
 }
 
 /**
@@ -166,8 +182,13 @@ export function useTrendDay(siteCode: string | null | undefined, date: string | 
           ? { key: forKey, view: merged, status: "ready", error: null, stale: false }
           : { key: forKey, view: null, status: "error", error: "This day could not be read back from the phone.", stale: false },
       );
-    } else if (cached) {
+    } else if (cached && fresh.status === null) {
+      // The request never reached the server: the phone's copy is the day.
       setLoaded({ key: forKey, view: cached, status: "ready", error: null, stale: true });
+    } else if (cached && isServerTrouble(fresh.status)) {
+      // The server is up but failing for now. Readings can still be entered
+      // against the phone's copy; `error` says why it was not refreshed.
+      setLoaded({ key: forKey, view: cached, status: "ready", error: fresh.error, stale: false });
     } else {
       setLoaded({
         key: forKey,
@@ -208,13 +229,19 @@ export function useTrendDay(siteCode: string | null | undefined, date: string | 
       TrendSheetService.viewFromCache(siteCode, date)
         .then((cached) => {
           if (mine !== seq.current || !cached) return;
-          setLoaded((prev) => ({
-            key: forKey,
-            view: cached,
-            status: "ready",
-            error: null,
-            stale: prev.key === forKey ? prev.stale : false,
-          }));
+          setLoaded((prev) => {
+            const same = prev.key === forKey;
+            // The server refused this day: a cache change elsewhere (a pull,
+            // another day's save) must not put the refused copy back on screen.
+            if (same && prev.status === "error") return prev;
+            return {
+              key: forKey,
+              view: cached,
+              status: "ready",
+              error: same ? prev.error : null,
+              stale: same ? prev.stale : false,
+            };
+          });
         })
         .catch(() => {});
     });

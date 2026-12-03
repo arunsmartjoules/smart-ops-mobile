@@ -224,6 +224,8 @@ class SyncEngineImpl implements SyncEngine {
    * waited for all of them even when the device had nothing to push.
    */
   private cancelRequested = false;
+  /** Bumped by cleanup(), so work queued before a sign-out can tell it is stale. */
+  private sessionEpoch = 0;
 
   // Track previous connectivity to detect offline→online transitions
   private wasConnected = false;
@@ -905,8 +907,27 @@ class SyncEngineImpl implements SyncEngine {
       this.cancelRequested = true;
       await this.trendPrefetchPromise;
     }
+    // And for a queue flush started on its own (a trend save, the app going
+    // to the background): a reply it applies after clearDatabase() would write
+    // this user's data back for the next one. It stops after the item it is
+    // sending. A flush started while we waited sees the flag and sends nothing.
+    while (this.flushPromise) {
+      this.cancelRequested = true;
+      try {
+        await this.flushPromise;
+      } catch (err) {
+        logger.warn("SyncEngine.cleanup: in-flight queue flush ended with error", {
+          module: "SYNC_ENGINE",
+          error: err,
+        });
+      }
+    }
+    // A flushQueue() call still waiting on the sync above must not start a
+    // flush once the flag is cleared below.
+    this.sessionEpoch += 1;
 
     this.cancelRequested = false;
+    this.flushRequested = false;
     this.userId = null;
     this.syncPromise = null;
     this.wasConnected = false;
@@ -969,12 +990,15 @@ class SyncEngineImpl implements SyncEngine {
    * server (e.g. reconciling an optimistic check-in id before check-out).
    */
   async flushQueue(): Promise<void> {
+    const epoch = this.sessionEpoch;
     // Let a running sync finish first (its flush step and ours must not
     // overlap), then flush anyway: the sync's flush may have read the queue
     // before the caller's item was added. With nothing new this is one read.
     if (this.syncPromise) {
       await this.syncPromise.catch(() => {});
     }
+    // Signed out while waiting: the queue belongs to the user who left.
+    if (epoch !== this.sessionEpoch) return;
     await this._flushQueue();
     await this.refreshQueueCounts();
   }
@@ -1218,6 +1242,8 @@ class SyncEngineImpl implements SyncEngine {
     let forbiddenThisFlush = 0;
 
     for (const item of items) {
+      // Sign-out is waiting (cleanup): stop between items, never mid-item.
+      if (this.cancelRequested) break;
       // Give up on an item once EITHER counter is exhausted (Req 3.5):
       //  - retry_count > MAX_4XX_RETRIES        → the server keeps rejecting it
       //  - transient_retry_count > MAX_5XX_RETRIES → the server keeps erroring on

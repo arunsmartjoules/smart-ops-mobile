@@ -279,6 +279,14 @@ export default function TrendSheetHub() {
                       No connection. Showing what is on this phone.
                     </Text>
                   </View>
+                ) : day.error ? (
+                  // The server answered but is failing for now (useTrendDay keeps the phone's copy).
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4 }}>
+                    <Bx name="bx-error-circle" size={15} color={t.muted} />
+                    <Text style={[f.t(12.5), { color: t.muted, flex: 1 }]}>
+                      Could not refresh from the server. Showing what is on this phone.
+                    </Text>
+                  </View>
                 ) : null}
                 {site && !site.ready && date === today ? (
                   <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, paddingHorizontal: 4 }}>

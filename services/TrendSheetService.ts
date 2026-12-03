@@ -222,6 +222,14 @@ async function fetchDay(siteCode: string, date: string): Promise<TrendLoaded<Tre
  * Save one category on the phone and queue it for the server. Saving the same
  * category again replaces the earlier entry, and the earlier queue item with
  * it, so only the latest save is ever sent.
+ *
+ * Order matters. The row is written before the new item is queued, so a flush
+ * that sends the new item at once finds its own save in the row and marks it.
+ * The earlier queue item is removed only once the new one is queued: if
+ * queueing fails, the earlier row is put back and the earlier save is still
+ * on its way. A flush that sends the earlier item in between is harmless: the
+ * server keeps the newer `client_saved_at`, and that answer does not touch the
+ * row, which no longer holds the earlier save.
  */
 async function saveCategory(
   siteCode: string,
@@ -237,10 +245,7 @@ async function saveCategory(
     calc_version: CALC_VERSION,
   };
 
-  const queued = await cacheManager.getPendingQueueItemsByType("trend_category_save");
-  for (const item of queued) {
-    if (item.payload?.entry_id === id) await cacheManager.dequeue(item.id);
-  }
+  const previous = (await db.select().from(trendEntries).where(eq(trendEntries.id, id)).limit(1))[0] ?? null;
 
   const row = {
     id,
@@ -262,9 +267,20 @@ async function saveCategory(
     payload,
   });
   if (!queueId) {
-    // Without a queue item the entry would look saved and never reach the server.
-    await db.delete(trendEntries).where(eq(trendEntries.id, id));
+    // Without a queue item this entry would look saved and never reach the
+    // server. Put back what was there, whose own queue item is untouched.
+    if (previous) {
+      await db.insert(trendEntries).values(previous).onConflictDoUpdate({ target: trendEntries.id, set: previous });
+    } else {
+      await db.delete(trendEntries).where(eq(trendEntries.id, id));
+    }
     throw new Error("This entry could not be stored on the phone. Try again.");
+  }
+
+  // Only the latest save is sent: drop the earlier ones for this category.
+  const queued = await cacheManager.getPendingQueueItemsByType("trend_category_save");
+  for (const item of queued) {
+    if (item.id !== queueId && item.payload?.entry_id === id) await cacheManager.dequeue(item.id);
   }
 
   notify();
@@ -388,18 +404,6 @@ async function giveUpSave(payload: TrendQueuePayload): Promise<void> {
   notify();
 }
 
-/** Remove a `replaced` notice (or a `failed` entry the user chose to discard). */
-async function discardEntry(siteCode: string, date: string, category: TrendCategory): Promise<void> {
-  ensureDatabaseConnection();
-  const id = trendEntryId(siteCode, date, category);
-  const queued = await cacheManager.getPendingQueueItemsByType("trend_category_save");
-  for (const item of queued) {
-    if (item.payload?.entry_id === id) await cacheManager.dequeue(item.id);
-  }
-  await db.delete(trendEntries).where(eq(trendEntries.id, id));
-  notify();
-}
-
 /** Drop the `replaced` notices of a day once the user has seen them. */
 async function acknowledgeReplaced(siteCode: string, date: string): Promise<void> {
   ensureDatabaseConnection();
@@ -422,13 +426,32 @@ export type TrendDeleteResult =
   | { ok: false; error: string; offline: boolean };
 
 /**
+ * Drop one entry this phone holds, and its queue items, but only while it is
+ * still the save that was read: a save made since then is the user's newer
+ * work and stays.
+ */
+async function discardSave(entry: TrendLocalEntry): Promise<void> {
+  const id = trendEntryId(entry.site_code, entry.entry_date, entry.category);
+  const queued = await cacheManager.getPendingQueueItemsByType("trend_category_save");
+  for (const item of queued) {
+    if (item.payload?.entry_id === id && item.payload?.body?.client_saved_at === entry.client_saved_at) {
+      await cacheManager.dequeue(item.id);
+    }
+  }
+  await db
+    .delete(trendEntries)
+    .where(and(eq(trendEntries.id, id), eq(trendEntries.client_saved_at, entry.client_saved_at)));
+}
+
+/**
  * Delete one category of a day, or the whole day (`category` null), on the
  * server. Needs a connection: a delete is not queued.
  *
- * This phone's own entries for it (and their queue items) go first, so a
- * save still waiting in the queue cannot put the entry back after the
- * server removed it. They are what the user asked to delete either way, so
- * they stay gone even when the server cannot be reached.
+ * This phone's own entries for it (and their queue items) are dropped only
+ * once the server has confirmed the delete, so a save still waiting in the
+ * queue cannot put the entry back. When the server cannot be reached or
+ * refuses, nothing on the phone changes: the unsent readings are still there
+ * and still on their way, which is what "Not deleted" tells the user.
  */
 async function deleteEntry(
   siteCode: string,
@@ -439,23 +462,37 @@ async function deleteEntry(
   const entries = (await readEntries(siteCode)).filter(
     (e) => e.entry_date === date && (category === null || e.category === category),
   );
-  for (const e of entries) await discardEntry(siteCode, date, e.category);
 
   const url = category ? `${dayUrl(siteCode, date)}/categories/${category}` : dayUrl(siteCode, date);
+  let res: Response;
+  let body: any;
   try {
-    const res = await apiFetch(url, { method: "DELETE" });
-    const body = await res.json().catch(() => null);
-    if (!res.ok || !body?.success || !body.data?.day) {
-      return { ok: false, error: body?.error || `HTTP ${res.status}`, offline: false };
-    }
-    await writeContext(body.data.day as TrendDayContext);
-    notify();
-    return { ok: true, deleted: body.data.deleted === true };
+    res = await apiFetch(url, { method: "DELETE" });
+    body = await res.json().catch(() => null);
   } catch (error) {
     logger.warn("TrendSheetService: delete failed", { module: MODULE, siteCode, date, category, error });
-    notify();
     return { ok: false, error: "No connection", offline: true };
   }
+  if (!res.ok || !body?.success || !body.data?.day) {
+    return { ok: false, error: body?.error || `HTTP ${res.status}`, offline: false };
+  }
+
+  try {
+    for (const e of entries) await discardSave(e);
+    await writeContext(body.data.day as TrendDayContext);
+  } catch (error) {
+    // The server has deleted it; say so. A save left in the queue may put it
+    // back on the next flush, which the day will then show.
+    logger.error("TrendSheetService: local cleanup after delete failed", {
+      module: MODULE,
+      siteCode,
+      date,
+      category,
+      error,
+    });
+  }
+  notify();
+  return { ok: true, deleted: body.data.deleted === true };
 }
 
 /**
@@ -575,7 +612,6 @@ const TrendSheetService = {
   saveCategory,
   replaySave,
   giveUpSave,
-  discardEntry,
   deleteEntry,
   enteredDatesOnPhone,
   acknowledgeReplaced,

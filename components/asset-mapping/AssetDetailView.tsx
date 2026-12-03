@@ -274,9 +274,12 @@ export default function AssetDetailView({
           </SectionCard>
         ) : null}
 
-        <ExtraFieldsCard asset={asset} fields={extraFields} onSave={onSaveExtraFields} />
+        {/* Keyed by asset: the screen switches assets in place (a deep link), and an
+            open form must never carry one asset's typing over to the next. */}
+        <ExtraFieldsCard key={`extra-${asset.asset_id}`} asset={asset} fields={extraFields} onSave={onSaveExtraFields} />
 
-        <EquipmentCard asset={asset} onOpen={equipment.onOpen} onAdd={equipment.onAdd} />
+        {/* Same reason: a half typed equipment name belongs to this asset only. */}
+        <EquipmentCard key={`equipment-${asset.asset_id}`} asset={asset} onOpen={equipment.onOpen} onAdd={equipment.onAdd} />
 
         {!noAccess ? (
           <Card radius={22} style={s.linkRow} onPress={onCannotAccess} accessibilityLabel="I cannot access this asset">

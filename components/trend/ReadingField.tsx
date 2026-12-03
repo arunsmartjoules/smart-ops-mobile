@@ -9,25 +9,30 @@
  *
  * While the field has focus it shows the digits as typed; once it is left it
  * shows them grouped the Indian way (18,242.50), as every other figure in the
- * app is written.
+ * app is written. What was typed is handed on unchanged; `parseTyped` in
+ * utils/trendSheet reads it (grouping commas, or a decimal comma).
  */
 import React, { useRef, useState } from "react";
 import { Pressable, Text, TextInput, View, type KeyboardTypeOptions } from "react-native";
 import { f, useJoTheme } from "@/components/jo/ui";
-import { formatIndian, parseTyped } from "@/utils/trendSheet";
+import { canonicalTyped, formatIndian } from "@/utils/trendSheet";
 
 const num = { fontVariant: ["tabular-nums" as const] };
 
 /** The figure's size; yesterday's reading uses the same so the two line up. */
 const FIGURE = 22;
 
-/** "18242.5" → "18,242.5": grouped, with the decimals exactly as typed. Anything unparsable is left as typed. */
+/**
+ * "18242.5" → "18,242.5", "12,5" → "12.5": grouped, with as many decimals as
+ * were typed. Read by the one parsing rule (`canonicalTyped`), so a decimal
+ * comma counts as decimals. Anything unparsable is left as typed.
+ */
 export function groupedText(raw: string): string {
-  const parsed = parseTyped(raw);
-  if (parsed.state !== "ok") return raw;
-  const dot = raw.indexOf(".");
-  const decimals = dot === -1 ? 0 : raw.length - dot - 1;
-  return formatIndian(parsed.value, decimals, decimals);
+  const canonical = canonicalTyped(raw);
+  if (canonical == null) return raw;
+  const dot = canonical.indexOf(".");
+  const decimals = dot === -1 ? 0 : canonical.length - dot - 1;
+  return formatIndian(Number(canonical), decimals, decimals);
 }
 
 export function ReadingInput({
@@ -40,6 +45,7 @@ export function ReadingInput({
   editable = true,
   error,
   muted,
+  calculated,
   keyboardType = "decimal-pad",
 }: {
   /** Shown inside the field and spoken; tests find the field by it. */
@@ -53,12 +59,20 @@ export function ReadingInput({
   error?: boolean;
   /** The value was worked out by the app, not typed. */
   muted?: boolean;
+  /**
+   * A figure the app worked out, shown while `value` is empty. It is never the
+   * field's text while it is being typed in (there it is the placeholder), so
+   * the first keystroke replaces it instead of being added to its digits.
+   */
+  calculated?: string;
   keyboardType?: KeyboardTypeOptions;
 }) {
   const t = useJoTheme();
   const input = useRef<TextInput>(null);
   const [focused, setFocused] = useState(false);
   const border = error ? t.bad : focused ? t.accent : t.lineMid;
+  const showCalculated = value === "" && !!calculated;
+  const shown = focused ? value : groupedText(showCalculated ? (calculated as string) : value);
   return (
     // Tapping anywhere on the field, the label included, starts typing.
     <Pressable
@@ -81,8 +95,9 @@ export function ReadingInput({
       <Text style={[f.t(13.5, 500), { color: muted ? t.muted : t.ink3, flexShrink: 1, maxWidth: "50%" }]}>{label}</Text>
       <TextInput
         ref={input}
-        value={focused ? value : groupedText(value)}
-        onChangeText={(v) => onChangeText(v.replace(/,/g, ""))}
+        value={shown}
+        // Passed on as typed: commas are read by parseTyped, which tells grouping from a decimal comma.
+        onChangeText={onChangeText}
         onFocus={() => setFocused(true)}
         onBlur={() => {
           setFocused(false);
@@ -92,7 +107,9 @@ export function ReadingInput({
         keyboardType={keyboardType}
         accessibilityLabel={label}
         accessibilityHint={hint}
-        placeholder=""
+        placeholder={showCalculated && focused ? groupedText(calculated as string) : ""}
+        // The same grey as a calculated figure shown while the field is left.
+        placeholderTextColor={t.ink3}
         selectionColor={t.accent}
         style={[
           f.t(FIGURE, 600),
@@ -101,7 +118,7 @@ export function ReadingInput({
             flex: 1,
             minWidth: 0,
             textAlign: "right",
-            color: muted ? t.ink3 : t.ink,
+            color: muted || showCalculated ? t.ink3 : t.ink,
             paddingVertical: 10,
             paddingHorizontal: 0,
             margin: 0,

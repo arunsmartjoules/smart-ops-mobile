@@ -346,16 +346,70 @@ export type ParsedNumber =
   | { state: "invalid" }
   | { state: "ok"; value: number };
 
+/** Digit grouping in the whole part: 1,234,567 (thousands) or 12,34,567 (Indian lakhs). */
+const THOUSANDS_GROUPS = /^[0-9]{1,3}(,[0-9]{3})+$/;
+const INDIAN_GROUPS = /^[0-9]{1,2}(,[0-9]{2})*,[0-9]{3}$/;
+/** A decimal comma, as a comma-decimal keyboard types it: "12,5", "1234,50", ",5". */
+const DECIMAL_COMMA = /^([0-9]*),([0-9]{1,2})$/;
+
 /**
- * A number as typed in a field. Commas are allowed as separators; a minus sign
- * only when `allowNegative` (a hand typed saving). Anything else is invalid.
+ * The one rule for reading a typed number, as plain digits with an optional
+ * leading "-" and "." ("-1234.5"); null when it cannot be read without guessing.
+ *
+ * Commas:
+ * - With a "." in the text, the "." is the decimal point and every comma must
+ *   be digit grouping in the whole part ("1,234.5", "1,23,456.75").
+ * - Without one, a single comma followed by one or two final digits is a
+ *   decimal comma ("12,5" is 12.5, "1234,50" is 1234.5).
+ * - Otherwise commas must be whole digit grouping, thousands or Indian, which
+ *   always ends in three digits ("12,345" and "1,23,456" are grouping).
+ * - Anything else is refused, not guessed: "12,3456", "1,23,45", "1.234,5",
+ *   "12," and "1,2,3" are invalid.
+ *
+ * A minus sign (ASCII or U+2212) only when `allowNegative` (a hand typed saving).
+ */
+export function canonicalTyped(raw: string | null | undefined, allowNegative = false): string | null {
+  let body = String(raw ?? "").trim();
+  let sign = "";
+  if (body.startsWith("-") || body.startsWith("−")) {
+    if (!allowNegative) return null;
+    sign = "-";
+    body = body.slice(1);
+  }
+  if (!/^[0-9.,]+$/.test(body)) return null;
+
+  let whole: string;
+  let frac: string | null = null;
+  const parts = body.split(".");
+  if (parts.length > 2) return null;
+  if (parts.length === 2) {
+    whole = parts[0] as string;
+    frac = parts[1] as string;
+    if (frac.includes(",")) return null;
+  } else {
+    const decimalComma = DECIMAL_COMMA.exec(body);
+    whole = decimalComma ? (decimalComma[1] as string) : body;
+    frac = decimalComma ? (decimalComma[2] as string) : null;
+  }
+  if (whole.includes(",")) {
+    if (!THOUSANDS_GROUPS.test(whole) && !INDIAN_GROUPS.test(whole)) return null;
+    whole = whole.replace(/,/g, "");
+  }
+  // "." or "," on its own holds no digit.
+  if (whole === "" && !frac) return null;
+  return `${sign}${whole}${frac != null ? `.${frac}` : ""}`;
+}
+
+/**
+ * A number as typed in a field, read by `canonicalTyped` (grouping commas or
+ * a decimal comma). Empty when nothing is typed; invalid when it cannot be
+ * read without guessing.
  */
 export function parseTyped(raw: string | null | undefined, allowNegative = false): ParsedNumber {
-  const text = String(raw ?? "").trim();
-  if (text === "") return { state: "empty" };
-  const pattern = allowNegative ? /^[-−]?[0-9][0-9,]*(\.[0-9]*)?$|^[-−]?\.[0-9]+$/ : /^[0-9][0-9,]*(\.[0-9]*)?$|^\.[0-9]+$/;
-  if (!pattern.test(text)) return { state: "invalid" };
-  const value = Number(text.replace(/,/g, "").replace("−", "-"));
+  if (String(raw ?? "").trim() === "") return { state: "empty" };
+  const canonical = canonicalTyped(raw, allowNegative);
+  if (canonical == null) return { state: "invalid" };
+  const value = Number(canonical);
   return Number.isFinite(value) ? { state: "ok", value } : { state: "invalid" };
 }
 

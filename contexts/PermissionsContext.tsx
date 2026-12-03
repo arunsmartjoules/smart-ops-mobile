@@ -19,6 +19,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { AppState } from "react-native";
@@ -202,6 +203,10 @@ export function PermissionsProvider({ children }: { children: React.ReactNode })
     useState<ProjectTypePageMatrix>(DEFAULT_PROJECT_TYPE_PAGES);
   // The user the saved settings are known for (see `projectTypePagesReady`).
   const [pagesSettledFor, setPagesSettledFor] = useState<string | null>(null);
+  // The user the server has answered Pages by Project Type for. The cached
+  // copy and the fetch start together; once the server has answered, a slower
+  // cache read must not put the older copy back.
+  const pagesFetchedFor = useRef<string | null>(null);
 
   // Re-check when the app returns to the foreground (an admin may have
   // changed the matrix).
@@ -269,10 +274,10 @@ export function PermissionsProvider({ children }: { children: React.ReactNode })
     };
     AsyncStorage.getItem(PAGES_CACHE_KEY)
       .then((raw) => {
-        if (!cancelled && raw) {
-          setProjectTypePages(parseProjectTypePages(JSON.parse(raw)));
-          settle();
-        }
+        // The server already answered (this pass or an earlier one): it is newer than the cache.
+        if (cancelled || !raw || pagesFetchedFor.current === userId) return;
+        setProjectTypePages(parseProjectTypePages(JSON.parse(raw)));
+        settle();
       })
       .catch(() => {});
     apiFetch(`${API_BASE_URL}/api/project-type-pages`)
@@ -280,6 +285,7 @@ export function PermissionsProvider({ children }: { children: React.ReactNode })
         const body = await res.json().catch(() => null);
         if (cancelled) return;
         if (res.ok && body?.success && body.data?.matrix) {
+          pagesFetchedFor.current = userId;
           setProjectTypePages(parseProjectTypePages(body.data.matrix));
           AsyncStorage.setItem(PAGES_CACHE_KEY, JSON.stringify(body.data.matrix)).catch(() => {});
         } else {

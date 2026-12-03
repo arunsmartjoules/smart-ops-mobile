@@ -32,7 +32,7 @@ import {
 } from "@/components/trend/TrendKit";
 import { usePermissions } from "@/contexts/PermissionsContext";
 import { isModuleOnFor } from "@/services/ProjectTypePages";
-import JoulePaysHomeService, { type HomeLoaded } from "@/services/JoulePaysHomeService";
+import JoulePaysHomeService, { electricityUnit } from "@/services/JoulePaysHomeService";
 import TrendSheetService from "@/services/TrendSheetService";
 import { useTrendSites } from "@/services/TrendSheetSites";
 import {
@@ -102,18 +102,25 @@ export function JoulePaysHome({
     void reloadDay();
   }, [refreshTick, reloadDay]);
 
-  // The billing month that holds today, by name. Until today's day is known,
-  // the calendar month: right for every site whose month starts on the 1st.
-  const month = day.view?.cycle_month ?? today.slice(0, 7);
+  // The billing month that holds today. Today's trend day names it; without
+  // one (a dashboard-only role, or the day could not be loaded) the service
+  // places today from the server's dates for the month. The calendar month is
+  // wrong at a site with a cycle day: on 3 Dec, December at a site whose
+  // month starts on the 8th is 8 Dec to 7 Jan and has not started.
+  const knownMonth = entryOk && setUp ? (day.view?.cycle_month ?? null) : null;
+  // Wait for today's day before choosing, so the month is not asked twice.
+  const waitForDay = entryOk && (!sitesLoaded || (setUp && !day.view && day.status === "loading"));
+  const scope = waitForDay ? null : `${userId}|${siteCode}|${knownMonth ?? `today ${today}`}`;
 
   const monthState = useLoaded(
-    entryOk && setUp ? `${userId}|${siteCode}|${month}|${refreshTick}` : null,
-    () => JoulePaysHomeService.getMonth(userId, siteCode, month),
+    entryOk && setUp && scope ? `${scope}|${refreshTick}` : null,
+    () => JoulePaysHomeService.getMonthNow(userId, siteCode, today, knownMonth),
   );
   const contractState = useLoaded(
-    contractOk ? `${userId}|${siteCode}|${month}|${refreshTick}` : null,
-    () => JoulePaysHomeService.getContract(userId, siteCode, month),
+    contractOk && scope ? `${scope}|${refreshTick}` : null,
+    () => JoulePaysHomeService.getContractNow(userId, siteCode, today, knownMonth),
   );
+  const electricity = electricityUnit(site?.categories);
 
   if (!entryOk && !contractOk) {
     return (
@@ -136,7 +143,9 @@ export function JoulePaysHome({
   }
 
   const monthData = monthState?.ok ? monthState.data : null;
+  const monthName = monthState?.month ?? "";
   const contract = contractState?.ok ? contractState.data : null;
+  const contractMonth = contractState?.month ?? "";
   const fromCache = (monthState?.ok && monthState.isFromCache) || (contractState?.ok && contractState.isFromCache);
   const canOpen = !locked && entryOk && setUp;
 
@@ -149,15 +158,24 @@ export function JoulePaysHome({
             No connection. Showing the last figures on this phone.
           </Text>
         </View>
+      ) : day.view && day.error ? (
+        // The server answered but is failing for now (useTrendDay keeps the phone's copy).
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4 }}>
+          <Bx name="bx-error-circle" size={15} color={t.muted} />
+          <Text style={[f.t(12.5), { color: t.muted, flex: 1 }]}>
+            Could not refresh from the server. Showing the last figures on this phone.
+          </Text>
+        </View>
       ) : null}
 
       {entryOk && setUp ? (
         monthData ? (
           <CycleCard
             list={monthData}
-            month={month}
+            month={monthName}
             today={today}
-            onPress={canOpen ? () => goTrend("/trend-month", { siteCode, month }) : undefined}
+            unit={electricity}
+            onPress={canOpen ? () => goTrend("/trend-month", { siteCode, month: monthName }) : undefined}
           />
         ) : monthState == null ? (
           <Shimmer height={250} radius={28} />
@@ -171,7 +189,7 @@ export function JoulePaysHome({
         )
       ) : contract ? (
         // A dashboard-only role: the month's Electricity figure without the daily strip.
-        <ContractHero contract={contract} month={month} />
+        <ContractHero contract={contract} month={contractMonth} />
       ) : null}
 
       {contractOk ? (
@@ -208,8 +226,8 @@ export function JoulePaysHome({
  * The latest answer for `key`, null while it loads. An answer for an older
  * key (the site or month changed meanwhile) is never shown.
  */
-function useLoaded<T>(key: string | null, run: () => Promise<HomeLoaded<T>>): HomeLoaded<T> | null {
-  const [state, setState] = useState<{ key: string; value: HomeLoaded<T> } | null>(null);
+function useLoaded<R>(key: string | null, run: () => Promise<R>): R | null {
+  const [state, setState] = useState<{ key: string; value: R } | null>(null);
   const runRef = React.useRef(run);
   useEffect(() => {
     runRef.current = run;
@@ -240,11 +258,14 @@ function CycleCard({
   list,
   month,
   today,
+  unit,
   onPress,
 }: {
   list: TrendDayList;
   month: string;
   today: string;
+  /** The site's Electricity unit; null when not known (the figure then shows none). */
+  unit: string | null;
   onPress?: () => void;
 }) {
   const t = useJoTheme();
@@ -259,12 +280,13 @@ function CycleCard({
   const loss = summary.saving != null && summary.saving < 0;
 
   const heading = "Electricity saved this billing month";
+  const withUnit = (value: number) => `${formatIndian(value, 0, 0)}${unit ? ` ${unit}` : ""}`;
   const figureWords =
     summary.saving == null
       ? "Nothing saved yet"
       : loss
-        ? `${formatIndian(Math.abs(summary.saving), 0, 0)} kWh over the baseline`
-        : `${formatPct(summary.saving_pct)}, ${formatIndian(summary.saving, 0, 0)} kWh`;
+        ? `${withUnit(Math.abs(summary.saving))} over the baseline`
+        : `${formatPct(summary.saving_pct)}, ${withUnit(summary.saving)}`;
   const entryWords = !started
     ? "This billing month has not started"
     : missed.length === 0
@@ -287,7 +309,7 @@ function CycleCard({
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
             <Text style={[f.d(44, -0.03, 1.05), num, { color }]}>{formatPct(summary.saving_pct)}</Text>
             <Text style={[f.t(15, 500), num, { color: t.ink, flexShrink: 1, textAlign: "right" }]} numberOfLines={1}>
-              {`${formatIndian(summary.saving, 0, 0)} kWh`}
+              {withUnit(summary.saving)}
             </Text>
           </View>
         )}

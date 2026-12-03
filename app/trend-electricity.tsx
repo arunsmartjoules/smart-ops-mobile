@@ -105,12 +105,20 @@ interface BlockForm {
   add: string | null;
   deduct: string | null;
   /**
-   * The overrides above came from an entry this phone has not sent yet. The
-   * day on screen already shows them (it is a preview of that entry), so they
-   * cannot be told apart from carried values by comparing; they are sent
-   * again as they are, or re-saving would quietly drop a meter swap.
+   * The factor and adjustments above came from an entry this phone has not
+   * sent yet. The day on screen already shows them (it is a preview of that
+   * entry), so they cannot be told apart from carried values by comparing;
+   * they are sent again as they are.
    */
   sticky: boolean;
+  /**
+   * The opening reading was typed by the user: changed in the sheet, or typed
+   * in the unsent entry this form reopened. Only this sends the opening as
+   * "typed". The server keeps a typed opening as a meter swap until it is typed
+   * again, so a carried opening sent as typed would stop a later correction of
+   * the day before from carrying in.
+   */
+  openingEdited: boolean;
 }
 
 interface Form {
@@ -134,6 +142,7 @@ function initialForm(c: TrendViewCategory): Form {
         add: sent?.add_adjustment != null ? fieldText(sent.add_adjustment) : null,
         deduct: sent?.deduct_adjustment != null ? fieldText(sent.deduct_adjustment) : null,
         sticky: true,
+        openingEdited: sent?.opening_source === "typed",
       };
     } else {
       blocks[b.block_id] = {
@@ -143,6 +152,7 @@ function initialForm(c: TrendViewCategory): Form {
         add: null,
         deduct: null,
         sticky: false,
+        openingEdited: false,
       };
     }
   }
@@ -154,7 +164,15 @@ function initialForm(c: TrendViewCategory): Form {
   return { blocks, manual };
 }
 
-const EMPTY_BLOCK: BlockForm = { reading: "", opening: null, mf: null, add: null, deduct: null, sticky: false };
+const EMPTY_BLOCK: BlockForm = {
+  reading: "",
+  opening: null,
+  mf: null,
+  add: null,
+  deduct: null,
+  sticky: false,
+  openingEdited: false,
+};
 
 interface BlockState {
   block: TrendContextBlock;
@@ -186,8 +204,10 @@ function blockState(block: TrendContextBlock, form: BlockForm, date: string): Bl
   const deduct = form.deduct != null ? (typedValue(form.deduct) ?? 0) : block.deduct_adjustment;
   const parsed = parseTyped(form.reading);
   const value = parsed.state === "ok" ? parsed.value : null;
-  const openingTyped =
-    !units && form.opening != null && opening != null && (form.sticky || opening !== block.opening_reading);
+  // Never inferred from comparing with the carried opening: the carry can move
+  // under an open form (an earlier day synced), and a pending entry's preview
+  // shows its own opening as the carried one.
+  const openingTyped = !units && form.openingEdited && form.opening != null && opening != null;
   const base: BlockState = {
     block,
     form,
@@ -250,14 +270,40 @@ function blockBody(s: BlockState): TrendSaveBlock | null {
 
 /* ── Screen ────────────────────────────────────────────────────────────── */
 
-interface SheetDraft {
-  blockId: string;
-  /** "Save changes" was pressed with a problem: show the errors. */
-  tried: boolean;
+interface SheetValues {
   opening: string;
   mf: string;
   add: string;
   deduct: string;
+}
+
+interface SheetDraft extends SheetValues {
+  blockId: string;
+  /** "Save changes" was pressed with a problem: show the errors. */
+  tried: boolean;
+  /** What the sheet opened with, so "Save changes" applies only what the user changed. */
+  initial: SheetValues;
+}
+
+/**
+ * The fields "Save changes" writes into the form: only those whose value the
+ * user changed. A field left as it opened stays as it was in the form (carried,
+ * or what was set before), so opening the sheet and saving it untouched never
+ * turns a carried figure into a typed one. An empty adjustment reads as zero.
+ */
+function sheetPatch(draft: SheetDraft, units: boolean): Partial<BlockForm> {
+  const { initial } = draft;
+  const patch: Partial<BlockForm> = {};
+  if (!units) {
+    if (typedValue(draft.opening) !== typedValue(initial.opening)) {
+      patch.opening = draft.opening;
+      patch.openingEdited = true;
+    }
+    if (typedValue(draft.mf) !== typedValue(initial.mf)) patch.mf = draft.mf;
+  }
+  if ((typedValue(draft.add) ?? 0) !== (typedValue(initial.add) ?? 0)) patch.add = draft.add;
+  if ((typedValue(draft.deduct) ?? 0) !== (typedValue(initial.deduct) ?? 0)) patch.deduct = draft.deduct;
+  return patch;
 }
 
 function ElectricityForm({
@@ -317,15 +363,15 @@ function ElectricityForm({
     }));
   };
 
-  const openSheet = (s: BlockState) =>
-    setSheet({
-      blockId: s.block.block_id,
-      tried: false,
+  const openSheet = (s: BlockState) => {
+    const initial: SheetValues = {
       opening: s.form.opening ?? fieldText(s.block.opening_reading),
       mf: s.form.mf ?? fieldText(s.block.mf),
       add: s.form.add ?? (s.block.add_adjustment ? fieldText(s.block.add_adjustment) : ""),
       deduct: s.form.deduct ?? (s.block.deduct_adjustment ? fieldText(s.block.deduct_adjustment) : ""),
-    });
+    };
+    setSheet({ blockId: s.block.block_id, tried: false, ...initial, initial });
+  };
 
   const onSave = () => {
     if (missing > 0) {
@@ -439,7 +485,8 @@ function ElectricityForm({
         onChange={(patch) => setSheet((prev) => (prev ? { ...prev, ...patch } : prev))}
         onClose={() => setSheet(null)}
         onApply={(patch) => {
-          if (sheet) edit(sheet.blockId, patch);
+          // Saving the sheet untouched changes nothing, so it does not count as an edit either.
+          if (sheet && Object.keys(patch).length > 0) edit(sheet.blockId, patch);
           setSheet(null);
         }}
       />
@@ -658,11 +705,7 @@ function BlockSheet({
               onChange({ tried: true });
               return;
             }
-            onApply({
-              ...(units ? {} : { opening: draft.opening, mf: draft.mf }),
-              add: draft.add,
-              deduct: draft.deduct,
-            });
+            onApply(sheetPatch(draft, units));
           }}
         />
       }
