@@ -31,6 +31,9 @@ import AttendanceService, {
   getISTDateString,
   type Site,
 } from "@/services/AttendanceService";
+import { isJouleCoolSite } from "@/services/SiteResolver";
+import { askContinueDay, hasEndedSessionToday } from "@/components/attendance/continueDayPrompt";
+import { alreadyCheckedInMessage } from "@/components/attendance/lib";
 import HomeDashboardService, {
   type EfficiencyReading,
   type HomeSla,
@@ -73,6 +76,7 @@ import { makeJoStyles, useJoTheme, type JoTheme } from "@/hooks/useJoTheme";
 import { usePermissions } from "@/contexts/PermissionsContext";
 import { useNavInsets } from "@/components/jo/navInsets";
 import { RatingPromptCard } from "@/components/home/RatingPromptCard";
+import { JoulePaysHome } from "@/components/home/JoulePaysHome";
 import { clampToFloor, useOpsDateFloor } from "@/services/OpsDateRange";
 
 function formatLocationFailureMessage(
@@ -282,15 +286,19 @@ export default function Dashboard() {
     [sites, selectedSiteCode],
   );
   const activeSiteCode = activeSite?.site_code ?? null;
+  /** A JoulePays site: Home shows its trend sheet instead of tickets, SLA and efficiency. */
+  const isJoulePays = !!activeSite && !isJouleCoolSite(activeSite);
 
   const range = useMemo(
     () => clampToFloor(periodRange(period, todayIso, customRange), dateFloor),
     [period, todayIso, customRange, dateFloor],
   );
 
-  const summaryKey = activeSiteCode ? `${activeSiteCode}|${range.from}|${range.to}` : null;
-  const slaKey = activeSiteCode ? `${activeSiteCode}|${slaMonth}` : null;
-  const teamKey = activeSiteCode && !isOperator ? `${activeSiteCode}|${todayIso}` : null;
+  // None of these apply at a JoulePays site, so they are not asked for there.
+  const jouleCoolCode = isJoulePays ? null : activeSiteCode;
+  const summaryKey = jouleCoolCode ? `${jouleCoolCode}|${range.from}|${range.to}` : null;
+  const slaKey = jouleCoolCode ? `${jouleCoolCode}|${slaMonth}` : null;
+  const teamKey = jouleCoolCode && !isOperator ? `${jouleCoolCode}|${todayIso}` : null;
   const summary = summaryState && summaryState.key === summaryKey ? summaryState.data : null;
   const summaryFromCache = !!summary && !!summaryState?.fromCache;
   const summaryLoading = !!summaryKey && summaryState?.key !== summaryKey;
@@ -341,19 +349,26 @@ export default function Dashboard() {
     if (!userId) return;
     setCurrentTime(new Date());
     try {
-      // Cached first for an instant render.
-      const localSiteRows = await db
-        .select()
-        .from(userSites)
-        .where(eq(userSites.user_id, userId))
-        .catch(() => [] as { site_code: string; site_name: string }[]);
-      const cachedSites: Site[] = localSiteRows.map(
-        (row: { site_code: string; site_name: string }) => ({
-          site_code: row.site_code,
-          name: row.site_name,
-        }),
-      );
-      if (cachedSites.length > 0) setSites(cachedSites);
+      // Cached first for an instant render. Its own try: when the local database
+      // won't open, `db` is undefined and `db.select` throws before a `.catch`
+      // exists, which used to end the load before anything reached the server.
+      try {
+        const localSiteRows = await db
+          .select()
+          .from(userSites)
+          .where(eq(userSites.user_id, userId));
+        // Every mapped site: a JoulePays site gets its own Home (JoulePaysHome).
+        const cachedSites: Site[] = localSiteRows.map(
+          (row: { site_code: string; site_name: string; project_type: string | null }) => ({
+            site_code: row.site_code,
+            name: row.site_name,
+            project_type: row.project_type,
+          }),
+        );
+        if (cachedSites.length > 0) setSites(cachedSites);
+      } catch (error) {
+        logger.warn("Dashboard: saved sites unreadable, asking the server", { error });
+      }
 
       const cachedAtt = await AttendanceService.getTodayAttendance(userId).catch(() => null);
       if (cachedAtt) setTodayAttendance(cachedAtt);
@@ -363,7 +378,8 @@ export default function Dashboard() {
       if (net.isConnected === true) {
         const [attData, freshSites] = await Promise.all([
           AttendanceService.getTodayAttendance(userId, true).catch(() => null),
-          AttendanceService.getUserSites(userId, "JouleCool").catch(() => [] as Site[]),
+          // "" = every project type.
+          AttendanceService.getUserSites(userId, "").catch(() => [] as Site[]),
         ]);
         if (attData) setTodayAttendance(attData);
         if (freshSites.length > 0) setSites(freshSites);
@@ -452,6 +468,13 @@ export default function Dashboard() {
 
   const handleQuickCheckIn = async () => {
     if (!userId) return;
+    // Already ended today (often by mistake): continue that day or start new.
+    let resumeSession: AttendanceLog | null = null;
+    if (todayAttendance && hasEndedSessionToday(todayAttendance)) {
+      const choice = await askContinueDay(todayAttendance);
+      if (!choice) return;
+      if (choice === "continue") resumeSession = todayAttendance;
+    }
     setValidatingLocation(true);
     try {
       let { status } = await Location.getForegroundPermissionsAsync();
@@ -506,16 +529,24 @@ export default function Dashboard() {
         siteCode,
         loc.coords.latitude,
         loc.coords.longitude,
+        undefined,
+        resumeSession,
       );
       if (res.success) {
         Alert.alert(
           res.queued ? "Saved" : "Success",
           res.queued
-            ? "Checked in. It will sync automatically when your connection is stable."
-            : "Checked in successfully!",
+            ? `${resumeSession ? "Day continued" : "Checked in"}. It will sync automatically when your connection is stable.`
+            : res.message || "Checked in successfully!",
         );
         fetchData();
         markGatePunchedIn();
+      } else if (res.requiresCheckout && res.data) {
+        // This phone was behind the server: show the session that is open.
+        setTodayAttendance(res.data);
+        fetchData();
+        markGatePunchedIn();
+        Alert.alert("Already checked in", alreadyCheckedInMessage(res.data));
       } else {
         const ext = res as any;
         Alert.alert(
@@ -759,12 +790,21 @@ export default function Dashboard() {
       };
     }
     if (shiftComplete) {
+      // Start Day stays available after End Day: an operator who ended the day
+      // by mistake would otherwise be locked out until tomorrow (the app is
+      // gated on an open session). Restarting soon after a short session
+      // resumes it server-side instead of opening a second one.
       return {
         label: "Day ended",
         big: shiftMinutes != null ? durationLabel(shiftMinutes) : dash,
         sub: `${clock(todayAttendance?.check_in_time)}–${clock(todayAttendance?.check_out_time)} · ${format(currentTime, "EEE, dd MMM")}`,
         slaTag,
-        cta: { label: "Attendance", icon: "done" as const, onPress: navigateToAttendance },
+        cta: {
+          label: "Start Day",
+          icon: "in" as const,
+          onPress: handleQuickCheckIn,
+          busy: validatingLocation,
+        },
       };
     }
     return {
@@ -865,7 +905,7 @@ export default function Dashboard() {
           the cards scroll underneath. */}
       <View style={styles.top}>
         {header}
-        {showDashboard ? (
+        {showDashboard && !isJoulePays ? (
           <DateButton
             label={periodLabel}
             meta={periodMeta}
@@ -887,7 +927,28 @@ export default function Dashboard() {
           }
         >
 
-        {isOperator ? (
+        {isJoulePays && activeSiteCode ? (
+          <>
+            {isOperator ? (
+              <ShiftHero
+                label={techHero.label}
+                big={techHero.big}
+                sub={techHero.sub}
+                slaTag={null}
+                slaTagColor={slaCol}
+                cta={techHero.cta}
+                onPress={!isLocked && canView("attendance") ? navigateToAttendance : undefined}
+              />
+            ) : null}
+            <JoulePaysHome
+              userId={userId}
+              siteCode={activeSiteCode}
+              today={todayIso}
+              refreshTick={refreshTick}
+              locked={isLocked}
+            />
+          </>
+        ) : isOperator ? (
           <>
             <ShiftHero
               label={techHero.label}

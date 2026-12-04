@@ -24,7 +24,6 @@ import {
   launchImageLibrarySafe,
   takePendingCapture,
 } from "@/utils/safeImagePicker";
-import { StorageService } from "@/services/StorageService";
 import { EmptyState, JoPage, useJoTheme } from "@/components/jo/ui";
 import {
   PMChecklistSkeleton,
@@ -95,9 +94,9 @@ export default function PMExecutionScreen() {
   const [fetchingChecklist, setFetchingChecklist] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showCompletionModal, setShowCompletionModal] = useState(false);
-  const [uploadingItems, setUploadingItems] = useState<Record<string, boolean>>(
-    {},
-  );
+  // Task photos no longer upload while the operator waits (see
+  // processPickedUri), so nothing is ever "uploading" on this screen.
+  const [uploadingItems] = useState<Record<string, boolean>>({});
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [completionAttempted, setCompletionAttempted] = useState(false);
 
@@ -334,74 +333,22 @@ export default function PMExecutionScreen() {
     async (itemId: string, action: ChecklistImageAction) => {
       // Belt-and-suspenders: refuse all writes while the gate forbids editing.
       if (!canEdit) return;
+      // Same as the before/after photos: the photo shows and is saved on the
+      // phone at once, and PMService hands it to the upload queue, which
+      // sends it (now, or once there is signal) and swaps in its link. The
+      // operator never waits on an upload or sees an "offline" message.
       const processPickedUri = async (pickedUri: string) => {
-        if (!isConnected) {
-          setResponses((prev) => {
-            const next = {
-              ...prev,
-              [itemId]: {
-                ...prev[itemId],
-                image_url: pickedUri,
-              },
-            };
-            handleSave(true, undefined, next);
-            return next;
-          });
-          Alert.alert(
-            "Saved Offline",
-            "Image saved locally and will upload when you are back online.",
-          );
-          return;
-        }
-
-        setUploadingItems((prev) => ({ ...prev, [itemId]: true }));
-
-        try {
-          const fileName = `pm-checklists/${itemId}_${Date.now()}.jpg`;
-          const publicUrl = await StorageService.uploadFile(
-            "jouleops-attachments",
-            fileName,
-            pickedUri,
-          );
-
-          setResponses((prev) => {
-            const next = {
-              ...prev,
-              [itemId]: {
-                ...prev[itemId],
-                image_url: publicUrl || pickedUri,
-              },
-            };
-            handleSave(true, undefined, next);
-            return next;
-          });
-
-          if (!publicUrl) {
-            Alert.alert(
-              "Saved Offline",
-              "Image upload will retry automatically when online.",
-            );
-          }
-        } catch (err) {
-          logger.error("Error during PM image upload:", { error: err });
-          setResponses((prev) => {
-            const next = {
-              ...prev,
-              [itemId]: {
-                ...prev[itemId],
-                image_url: pickedUri,
-              },
-            };
-            handleSave(true, undefined, next);
-            return next;
-          });
-          Alert.alert(
-            "Saved Offline",
-            "Image saved locally and upload will retry automatically.",
-          );
-        } finally {
-          setUploadingItems((prev) => ({ ...prev, [itemId]: false }));
-        }
+        setResponses((prev) => {
+          const next = {
+            ...prev,
+            [itemId]: {
+              ...prev[itemId],
+              image_url: pickedUri,
+            },
+          };
+          handleSave(true, undefined, next);
+          return next;
+        });
       };
 
       const pickFromSource = async (source: "camera" | "library") => {

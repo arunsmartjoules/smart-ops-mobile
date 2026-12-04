@@ -63,6 +63,14 @@ export const safeTime = (value: string | undefined, pattern: string) => {
   return Number.isNaN(d.getTime()) ? "—" : format(d, pattern);
 };
 
+/**
+ * Shown when Start Day is refused because the server already holds an open
+ * session. Names the day too: the session may have started before midnight.
+ */
+export function alreadyCheckedInMessage(session: { check_in_time?: string }) {
+  return `You've been checked in since ${safeTime(session.check_in_time, "d MMM, h:mm a")}. Use End Day on Home when your shift is over.`;
+}
+
 export function formatLocationFailureMessage(
   message: string,
   userLocation?: { latitude: number; longitude: number } | null,

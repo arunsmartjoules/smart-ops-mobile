@@ -355,7 +355,7 @@ const TicketDetailModal = React.memo(
                   </View>
                 ) : null}
                 <PrimaryButton
-                  label={isDirty ? "Update ticket" : "No changes yet"}
+                  label={isDirty ? (ticket.status === NO_ACCESS_STATUS ? "Resume work" : "Update ticket") : "No changes yet"}
                   icon="bx-check"
                   busy={isUpdating}
                   disabled={!isDirty}

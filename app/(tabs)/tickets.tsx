@@ -23,6 +23,7 @@ import { db, tickets as ticketsTable, areas } from "@/database";
 import { eq, desc } from "drizzle-orm";
 import logger from "@/utils/logger";
 import { slaDueFromMs } from "@/utils/ticketSla";
+import { isResumeToOpen, resumeStatusOnTicket, resumeTargetFor } from "@/utils/ticketResume";
 import {
   istDayStartMsFromYmd,
   istDayEndMsFromYmd,
@@ -94,6 +95,8 @@ const mapAssetToOption = (asset: any): SelectOption => ({
 });
 
 const getDefaultUpdateStatus = (ticket: Ticket) => {
+  // A No Access ticket's only way forward is Resume, back to where it came from.
+  if (ticket.status === NO_ACCESS_STATUS) return resumeTargetFor(ticket);
   if (ticket.status === "Open") return "Inprogress";
   if (ticket.status === "Inprogress") return "Resolved";
   return ticket.status;
@@ -135,6 +138,7 @@ const normalizeRealtimeTicket = (source: any): Ticket => ({
   contact_number: source.contact_number || undefined,
   before_temp: source.before_temp ?? null,
   after_temp: source.after_temp ?? null,
+  resume_status: source.resume_status ?? null,
 });
 
 export default function Tickets() {
@@ -672,6 +676,7 @@ export default function Tickets() {
                   after_temp: t.after_temp ?? undefined,
                   sla: t.sla ?? null,
                   sla_due_at: slaDueFromMs(t.sla_due_at) ?? null,
+                  resume_status: t.resume_status ?? null,
                   location: t.area || "",
                   area_asset: t.area || "",
                   internal_remarks: t.description || "",
@@ -1412,6 +1417,7 @@ export default function Tickets() {
       const optimisticTicket = {
         ...selectedTicket,
         ...payload,
+        resume_status: resumeStatusOnTicket(selectedTicket, updateStatus),
         responded_at:
           updateStatus === "Inprogress" || updateStatus === "Resolved"
             ? selectedTicket.responded_at || nowIso
@@ -1436,13 +1442,14 @@ export default function Tickets() {
               client_signature: signoff.client_signature,
             }
           : payload,
+        { respondedAt: selectedTicket.responded_at },
       );
 
       const apiConfirmed = res.success === true;
       const queuedOffline =
         !apiConfirmed && (res.isNetworkError === true || res.queued === true);
 
-      if (apiConfirmed) {
+      if (apiConfirmed && !isResumeToOpen(selectedTicket.status, updateStatus)) {
         WhatsAppService.sendStatusUpdate(
           optimisticTicket,
           updateStatus,

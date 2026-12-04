@@ -32,6 +32,10 @@ import {
   replayError,
 } from "./SiteLogCategoryAccess";
 import PMService from "./PMService";
+import TrendSheetService, { type TrendQueuePayload } from "./TrendSheetService";
+import { isTrendSite, resetTrendSites } from "./TrendSheetSites";
+import { normalizeSiteIdentity, subscribeSelectedSite } from "./SiteSelection";
+import { isJouleCoolSite } from "./SiteResolver";
 import logger from "../utils/logger";
 import { getValidAuthToken } from "./AuthTokenManager";
 import { db, attendanceLogs, pmInstances } from "../database";
@@ -141,6 +145,7 @@ const TTL = {
   chiller_readings: 15 * 60 * 1000,
   sites: 60 * 60 * 1000,
   reference: 120 * 60 * 1000,
+  trend_sheet: 15 * 60 * 1000,
 } as const;
 
 // ─── Queue give-up thresholds ─────────────────────────────────────────────────
@@ -151,6 +156,12 @@ const TTL = {
 // most once per flush cycle (~15 min / on reconnect / on foreground).
 const MAX_4XX_RETRIES = 5;
 const MAX_5XX_RETRIES = 50;
+/**
+ * Passes one drain makes over the queue. A pass only picks up items added
+ * since the last one (follow-ups such as a photo's link), so this is a guard
+ * against a runaway producer, not a retry count.
+ */
+const MAX_FLUSH_PASSES = 5;
 
 // ─── Shared apiFetch helper ───────────────────────────────────────────────────
 
@@ -187,6 +198,9 @@ class SyncEngineImpl implements SyncEngine {
   // Lifecycle handles
   private netUnsubscribe: (() => void) | null = null;
   private appStateSubscription: { remove: () => void } | null = null;
+  private siteSelectionUnsubscribe: (() => void) | null = null;
+  /** A trend sheet prefetch started by a site switch; cleanup() waits for it. */
+  private trendPrefetchPromise: Promise<void> | null = null;
   /** What the running sync is doing — see `diagnostics`. */
   private currentSyncStep: string | null = null;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -195,6 +209,8 @@ class SyncEngineImpl implements SyncEngine {
   private syncPromise: Promise<void> | null = null;
   /** In-flight queue flush — shared so two flushes never replay the same items. */
   private flushPromise: Promise<void> | null = null;
+  /** A flush was asked for while one was running — run again when it ends. */
+  private flushRequested = false;
   /** Chiller readings whose current state was pushed in the running flush. */
   private chillerStatePushedThisFlush = new Set<string>();
   /** Open entry screens holding off domain pulls (see holdPulls). */
@@ -208,6 +224,8 @@ class SyncEngineImpl implements SyncEngine {
    * waited for all of them even when the device had nothing to push.
    */
   private cancelRequested = false;
+  /** Bumped by cleanup(), so work queued before a sign-out can tell it is stale. */
+  private sessionEpoch = 0;
 
   // Track previous connectivity to detect offline→online transitions
   private wasConnected = false;
@@ -229,6 +247,9 @@ class SyncEngineImpl implements SyncEngine {
           site_id: r.site_id || null,
           site_code: r.site_code,
           site_name: r.site_name || r.name || r.site_code,
+          // JoulePays sites are in this list too (spec 0002, AC-52); screens
+          // kept to JouleCool read this to leave them out, offline as well.
+          project_type: r.project_type ?? null,
         }));
         await cacheManager.write("sites", records);
       },
@@ -285,6 +306,7 @@ class SyncEngineImpl implements SyncEngine {
               after_temp: t.after_temp ?? null,
               sla: t.sla ?? null,
               sla_due_at: slaDueToMs(t.sla_due_at),
+              resume_status: t.resume_status ?? null,
               area: t.area_asset || t.location || "",
               assigned_to: t.assigned_to || "",
               created_by: t.created_user || "",
@@ -569,13 +591,15 @@ class SyncEngineImpl implements SyncEngine {
       domain: "chiller_readings",
       ttlMs: TTL.chiller_readings,
       sync: async (_userId: string) => {
-        const sites = await cacheManager.read<{ site_code: string }>("sites");
-        const siteCodes = [...new Set(sites.map((s) => s.site_code))].filter(
-          (c) => typeof c === "string" && c.length > 0,
-        );
+        const sites = await cacheManager.read<{ site_code: string; project_type?: string | null }>("sites");
+        // Chiller is not used at JoulePays sites (spec 0002, AC-57), and the
+        // server refuses readings there, so don't pull for them.
+        const siteCodes = [
+          ...new Set(sites.filter((s) => isJouleCoolSite(s)).map((s) => s.site_code)),
+        ].filter((c) => typeof c === "string" && c.length > 0);
         if (siteCodes.length === 0) {
           logger.debug(
-            "SyncEngine.chiller_readings: skipped — user has no sites",
+            "SyncEngine.chiller_readings: skipped — user has no JouleCool sites",
             { module: "SYNC_ENGINE" },
           );
           return;
@@ -706,6 +730,18 @@ class SyncEngineImpl implements SyncEngine {
         await cacheManager.stampSyncedAt("areas");
       },
     },
+
+    // Priority 7: Consumption Trend Sheet (JoulePays sites). The site list,
+    // then yesterday, today and tomorrow for the selected site. Throws on a
+    // partial pull, so the stamp below is skipped and the next tick retries.
+    {
+      domain: "trend_sheet",
+      ttlMs: TTL.trend_sheet,
+      sync: async (userId: string) => {
+        await TrendSheetService.pull(userId, () => this.throwIfCancelled());
+        await cacheManager.stampSyncedAt("trend_sheet");
+      },
+    },
   ];
 
   // ── Status helpers ────────────────────────────────────────────────────────
@@ -808,6 +844,11 @@ class SyncEngineImpl implements SyncEngine {
       (nextState: AppStateStatus) => this.onAppStateChange(nextState),
     );
 
+    // A switch to a trend sheet site caches its days at once (see onSelectedSiteChange).
+    this.siteSelectionUnsubscribe = subscribeSelectedSite((identity, siteCode) =>
+      this.onSelectedSiteChange(identity, siteCode),
+    );
+
     // 15-minute foreground interval (Req 2.3)
     this.startForegroundInterval();
 
@@ -839,6 +880,9 @@ class SyncEngineImpl implements SyncEngine {
     this.appStateSubscription?.remove();
     this.appStateSubscription = null;
 
+    this.siteSelectionUnsubscribe?.();
+    this.siteSelectionUnsubscribe = null;
+
     if (this.intervalHandle !== null) {
       clearInterval(this.intervalHandle);
       this.intervalHandle = null;
@@ -858,11 +902,38 @@ class SyncEngineImpl implements SyncEngine {
         });
       }
     }
+    // Same for a site switch prefetch: its writes must land before the wipe.
+    if (this.trendPrefetchPromise) {
+      this.cancelRequested = true;
+      await this.trendPrefetchPromise;
+    }
+    // And for a queue flush started on its own (a trend save, the app going
+    // to the background): a reply it applies after clearDatabase() would write
+    // this user's data back for the next one. It stops after the item it is
+    // sending. A flush started while we waited sees the flag and sends nothing.
+    while (this.flushPromise) {
+      this.cancelRequested = true;
+      try {
+        await this.flushPromise;
+      } catch (err) {
+        logger.warn("SyncEngine.cleanup: in-flight queue flush ended with error", {
+          module: "SYNC_ENGINE",
+          error: err,
+        });
+      }
+    }
+    // A flushQueue() call still waiting on the sync above must not start a
+    // flush once the flag is cleared below.
+    this.sessionEpoch += 1;
 
     this.cancelRequested = false;
+    this.flushRequested = false;
     this.userId = null;
     this.syncPromise = null;
     this.wasConnected = false;
+    // The trend sheet site list is held in memory for the tab bar; drop it so
+    // the next user on this phone never reads the previous user's sites.
+    resetTrendSites();
 
     this.setStatus({
       connected: false,
@@ -919,12 +990,15 @@ class SyncEngineImpl implements SyncEngine {
    * server (e.g. reconciling an optimistic check-in id before check-out).
    */
   async flushQueue(): Promise<void> {
-    // Piggy-back on an in-flight syncNow() if there is one — its first step is
-    // _flushQueue, so by the time it resolves the queue is drained.
+    const epoch = this.sessionEpoch;
+    // Let a running sync finish first (its flush step and ours must not
+    // overlap), then flush anyway: the sync's flush may have read the queue
+    // before the caller's item was added. With nothing new this is one read.
     if (this.syncPromise) {
-      await this.syncPromise;
-      return;
+      await this.syncPromise.catch(() => {});
     }
+    // Signed out while waiting: the queue belongs to the user who left.
+    if (epoch !== this.sessionEpoch) return;
     await this._flushQueue();
     await this.refreshQueueCounts();
   }
@@ -1023,6 +1097,30 @@ class SyncEngineImpl implements SyncEngine {
     if (this.cancelRequested) throw new SyncCancelledError();
   }
 
+  /**
+   * The trend sheet pull caches days for the selected site only, and its TTL
+   * is 15 minutes, so a switch to another trend sheet site would leave that
+   * site with nothing on the phone until the next pull. Cache its days now,
+   * while there is a network. Skipped while an entry screen holds pulls.
+   */
+  private onSelectedSiteChange(identity: string, siteCode: string): void {
+    if (!this.userId || normalizeSiteIdentity(this.userId) !== identity) return;
+    if (!this._status.connected || this.pullHolds.size > 0) return;
+    if (this.trendPrefetchPromise || !isTrendSite(siteCode)) return;
+    this.trendPrefetchPromise = TrendSheetService.prefetchSite(siteCode, () => this.throwIfCancelled())
+      .catch((error) => {
+        if (error instanceof SyncCancelledError) return;
+        logger.warn("SyncEngine: trend sheet prefetch failed", {
+          module: "SYNC_ENGINE",
+          siteCode,
+          error,
+        });
+      })
+      .finally(() => {
+        this.trendPrefetchPromise = null;
+      });
+  }
+
   private async runHealthCheck(): Promise<void> {
     try {
       const response = await apiFetch("/api/health");
@@ -1084,20 +1182,55 @@ class SyncEngineImpl implements SyncEngine {
 
   // ── Queue flush ───────────────────────────────────────────────────────────
 
+  /**
+   * Single-flight queue drain. Two flushes must never run side by side (they
+   * would send the same items twice), so a request made while one is running
+   * joins it — but that run read its item list before the request, so the
+   * request also marks `flushRequested` and the run goes round again. Without
+   * this a photo queued during a sync waited for the next foreground or the
+   * 15-minute timer (a PM's photos took 23–46 minutes to reach the server).
+   *
+   * `flushPromise` is cleared inside the run, in the same synchronous step as
+   * the last `flushRequested` check, so no request can slip in between.
+   */
   private _flushQueue(): Promise<void> {
-    // Single-flight: screens now kick a flush right after queueing a photo, so
-    // a flush can be requested while a sync's flush is mid-way. Running both
-    // would upload/PUT the same queue items twice.
-    if (this.flushPromise) return this.flushPromise;
-    this.flushPromise = this._flushQueueOnce().finally(() => {
-      this.flushPromise = null;
-    });
+    if (this.flushPromise) {
+      this.flushRequested = true;
+      return this.flushPromise;
+    }
+    const run = async () => {
+      try {
+        do {
+          this.flushRequested = false;
+          await this._drainQueue();
+        } while (this.flushRequested && !this.cancelRequested);
+      } finally {
+        this.flushPromise = null;
+      }
+    };
+    this.flushPromise = run();
     return this.flushPromise;
   }
 
-  private async _flushQueueOnce(): Promise<void> {
-    const items = await cacheManager.getQueue();
-    if (items.length === 0) return;
+  /**
+   * Send everything that is waiting, including items added while sending —
+   * e.g. the "save the uploaded photo's link" update an upload queues, which
+   * otherwise waited for the next flush. Each item is tried at most once per
+   * drain, so a failing item can't spin; it is retried on the next flush.
+   */
+  private async _drainQueue(): Promise<void> {
+    const attempted = new Set<string>();
+    for (let pass = 0; pass < MAX_FLUSH_PASSES && !this.cancelRequested; pass++) {
+      const sent = await this._flushQueueOnce(attempted);
+      if (sent === 0) return;
+    }
+  }
+
+  /** One pass over the pending items not yet tried in this drain; returns how many it tried. */
+  private async _flushQueueOnce(attempted: Set<string> = new Set()): Promise<number> {
+    const items = (await cacheManager.getQueue()).filter((it) => !attempted.has(it.id));
+    if (items.length === 0) return 0;
+    for (const it of items) attempted.add(it.id);
     this.chillerStatePushedThisFlush.clear();
     this.siteLogStatePushedThisFlush.clear();
 
@@ -1109,6 +1242,8 @@ class SyncEngineImpl implements SyncEngine {
     let forbiddenThisFlush = 0;
 
     for (const item of items) {
+      // Sign-out is waiting (cleanup): stop between items, never mid-item.
+      if (this.cancelRequested) break;
       // Give up on an item once EITHER counter is exhausted (Req 3.5):
       //  - retry_count > MAX_4XX_RETRIES        → the server keeps rejecting it
       //  - transient_retry_count > MAX_5XX_RETRIES → the server keeps erroring on
@@ -1120,12 +1255,26 @@ class SyncEngineImpl implements SyncEngine {
         item.transient_retry_count > MAX_5XX_RETRIES
       ) {
         await cacheManager.deadLetterQueueItem(item.id);
-        logger.warn("SyncEngine: item moved to dead_letter", {
+        if (item.entity_type === "trend_category_save") {
+          // The entry would otherwise stay "Not sent yet" with no queue item.
+          await TrendSheetService.giveUpSave(item.payload as TrendQueuePayload).catch((error) =>
+            logger.warn("SyncEngine: could not mark the given up trend save", {
+              module: "SYNC_ENGINE",
+              id: item.id,
+              error,
+            }),
+          );
+        }
+        // Error level so it reaches the server's log (warnings stay on the
+        // phone in production): a change the phone gave up on must be
+        // visible to support. Ids and the error only — never the payload.
+        logger.error("SyncEngine: item moved to dead_letter", {
           module: "SYNC_ENGINE",
           id: item.id,
           entity_type: item.entity_type,
           retry_count: item.retry_count,
           transient_retry_count: item.transient_retry_count,
+          last_error: item.last_error?.slice(0, 300) ?? null,
         });
         continue;
       }
@@ -1196,6 +1345,7 @@ class SyncEngineImpl implements SyncEngine {
 
     // Refresh pending + failed counts after flush
     await this.refreshQueueCounts();
+    return items.length;
   }
 
   private async _processQueueItem(item: {
@@ -1333,6 +1483,15 @@ class SyncEngineImpl implements SyncEngine {
     } else if (entity_type === "lam_event") {
       endpoint = "/api/log-activity-master/event";
       method = "POST";
+
+    // ── Trend sheet category save ─────────────────────────────────────────
+    // The service sends the PUT and takes the answer: the returned day
+    // replaces the cached one and the local entry becomes synced, replaced or
+    // failed. It throws with a statusCode on a refusal, so the retry and
+    // dead letter rules above apply unchanged.
+    } else if (entity_type === "trend_category_save") {
+      await TrendSheetService.replaySave(payload as TrendQueuePayload);
+      return;
 
     // ── Attachment upload (delegated to AttachmentQueueService) ────────────
     } else if (entity_type === "attachment_upload") {
@@ -1753,6 +1912,18 @@ class SyncEngineImpl implements SyncEngine {
       if (this.intervalHandle !== null) {
         clearInterval(this.intervalHandle);
         this.intervalHandle = null;
+      }
+      // Leaving the app is the moment unsent work is most likely to be
+      // stranded (complete a PM, lock the phone). Send it now: Android keeps
+      // the process running for a while after backgrounding, which is usually
+      // enough. If the app is closed first, the background task sends it.
+      if (nextState === "background" && this._status.connected && this.userId) {
+        this.flushQueue().catch((e) =>
+          logger.warn("SyncEngine: send-on-background failed", {
+            module: "SYNC_ENGINE",
+            error: e,
+          }),
+        );
       }
     }
   }

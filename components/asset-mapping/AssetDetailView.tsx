@@ -20,7 +20,8 @@ import {
   useJoTheme,
 } from "@/components/jo/ui";
 import { formatISTDateTime } from "@/utils/istDate";
-import type { MappedAsset } from "@/services/AssetMappingService";
+import type { MappedAsset, MappingField, MappingFieldValue } from "@/services/AssetMappingService";
+import ExtraFieldsCard from "./ExtraFieldsCard";
 import {
   ActionPill,
   BottomBar,
@@ -64,6 +65,10 @@ interface Props {
     onOpen: (equipmentId: string) => void;
     onAdd: (name: string) => void;
   };
+  /** Admin-defined extra fields (visible ones, in order). */
+  extraFields: MappingField[];
+  /** Save changed extra-field values; resolves true when saved. */
+  onSaveExtraFields: (changes: Record<string, MappingFieldValue | null>) => Promise<boolean>;
   canApprove: boolean;
   approving: boolean;
   onApprove: () => void;
@@ -82,6 +87,8 @@ export default function AssetDetailView({
   onPreview,
   onEditSpecs,
   equipment,
+  extraFields,
+  onSaveExtraFields,
   canApprove,
   approving,
   onApprove,
@@ -267,7 +274,12 @@ export default function AssetDetailView({
           </SectionCard>
         ) : null}
 
-        <EquipmentCard asset={asset} onOpen={equipment.onOpen} onAdd={equipment.onAdd} />
+        {/* Keyed by asset: the screen switches assets in place (a deep link), and an
+            open form must never carry one asset's typing over to the next. */}
+        <ExtraFieldsCard key={`extra-${asset.asset_id}`} asset={asset} fields={extraFields} onSave={onSaveExtraFields} />
+
+        {/* Same reason: a half typed equipment name belongs to this asset only. */}
+        <EquipmentCard key={`equipment-${asset.asset_id}`} asset={asset} onOpen={equipment.onOpen} onAdd={equipment.onAdd} />
 
         {!noAccess ? (
           <Card radius={22} style={s.linkRow} onPress={onCannotAccess} accessibilityLabel="I cannot access this asset">

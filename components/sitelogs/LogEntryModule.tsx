@@ -109,8 +109,8 @@ export const LogEntryModule = ({
       : type === "Water"
         ? "Water Monitoring"
         : "Chemical Dosing";
-  // Fieldproxy log_activity_master uses these canonical labels; "Water
-  // Monitoring" doesn't exist there, FP rows are stored as "Water".
+  // log_activity_master stores these canonical labels; "Water Monitoring"
+  // doesn't exist there, those rows are stored as "Water".
   const activityLogType =
     type === "TempRH" ? "Temp RH" : type === "Water" ? "Water" : "Chemical Dosing";
   // Load Sites

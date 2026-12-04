@@ -5,6 +5,7 @@ import { launchCameraSafe, launchImageLibrarySafe } from "@/utils/safeImagePicke
 import { type SelectOption } from "./SearchableSelect";
 import { type Ticket } from "@/services/TicketsService";
 import { Bx, type BxName } from "@/components/jo/Bx";
+import { resumeHint, resumeTargetFor } from "@/utils/ticketResume";
 import { GlossFill, Card, f, makeJoStyles, useJoTheme } from "@/components/jo/ui";
 import {
   BoxInput,
@@ -326,7 +327,13 @@ const TicketDetailStatusUpdate = ({
     "Open",
   ];
 
+  // A No Access ticket is not offered a status grid; its one way forward is the
+  // Resume card below, which puts it back where it came from.
+  const isNoAccessTicket = ticket.status === NO_ACCESS_STATUS;
+  const resumeTarget = resumeTargetFor(ticket);
+
   const filteredStatuses = statuses.filter((st) => {
+    if (isNoAccessTicket) return false;
     if (ticket.status === "Resolved") return st === "Open";
     if (st === "Resolved" && ticket.status !== "Inprogress") return false;
     if (st === "Open") return false;
@@ -468,7 +475,7 @@ const TicketDetailStatusUpdate = ({
       : "Before required"
     : "Optional";
 
-  const hint = statusHintFor(updateStatus, mandatoryTempsForCategory);
+  const hint = isNoAccessTicket ? "" : statusHintFor(updateStatus, mandatoryTempsForCategory);
 
   const areaLabel = isOtherArea
     ? "Others"
@@ -480,40 +487,55 @@ const TicketDetailStatusUpdate = ({
     <View>
       <Card style={s.card}>
         <Text style={s.cardTitle}>Status</Text>
-        <View style={s.options} accessibilityRole="radiogroup" accessibilityLabel="New status">
-          {filteredStatuses.map((st) => {
-            const on = updateStatus === st;
-            return (
-              <TouchableOpacity
-                key={st}
-                onPress={() => {
-                  setUpdateStatus(st);
-                  if (!REMARKS_REQUIRED_STATUSES.includes(st)) {
-                    setAttachmentUri("");
-                  } else {
-                    setUpdateRemarks("");
-                  }
-                }}
-                activeOpacity={0.8}
-                accessibilityRole="radio"
-                accessibilityState={{ selected: on }}
-                style={[
-                  s.option,
-                  {
-                    backgroundColor: on ? t.accent : t.raised,
-                    borderColor: on ? t.accent : t.lineMid,
-                  },
-                ]}
-              >
-                {on ? <GlossFill color={t.accent} fg={t.onAccent} radius={18} bleed={1} /> : null}
-                <Bx name={STATUS_ICON[st] ?? "bx-check"} size={15} color={on ? t.onAccent : t.ink2} />
-                <Text style={[s.optionText, { color: on ? t.onAccent : t.ink2 }]}>
-                  {statusLabel(st)}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
+        {isNoAccessTicket ? (
+          <View
+            style={[s.resume, { backgroundColor: t.accent, borderColor: t.accent }]}
+            accessible
+            accessibilityLabel={`Resume work. ${resumeHint(resumeTarget)}`}
+          >
+            <GlossFill color={t.accent} fg={t.onAccent} radius={16} bleed={1} />
+            <Bx name="bx-play-circle" size={22} color={t.onAccent} />
+            <View style={s.resumeText}>
+              <Text style={[s.resumeTitle, { color: t.onAccent }]}>Resume work</Text>
+              <Text style={[s.resumeSub, { color: t.onAccent }]}>{resumeHint(resumeTarget)}</Text>
+            </View>
+          </View>
+        ) : (
+          <View style={s.options} accessibilityRole="radiogroup" accessibilityLabel="New status">
+            {filteredStatuses.map((st) => {
+              const on = updateStatus === st;
+              return (
+                <TouchableOpacity
+                  key={st}
+                  onPress={() => {
+                    setUpdateStatus(st);
+                    if (!REMARKS_REQUIRED_STATUSES.includes(st)) {
+                      setAttachmentUri("");
+                    } else {
+                      setUpdateRemarks("");
+                    }
+                  }}
+                  activeOpacity={0.8}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: on }}
+                  style={[
+                    s.option,
+                    {
+                      backgroundColor: on ? t.accent : t.raised,
+                      borderColor: on ? t.accent : t.lineMid,
+                    },
+                  ]}
+                >
+                  {on ? <GlossFill color={t.accent} fg={t.onAccent} radius={18} bleed={1} /> : null}
+                  <Bx name={STATUS_ICON[st] ?? "bx-check"} size={15} color={on ? t.onAccent : t.ink2} />
+                  <Text style={[s.optionText, { color: on ? t.onAccent : t.ink2 }]}>
+                    {statusLabel(st)}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
         {hint ? (
           <View style={s.hint}>
             <Bx name="bx-info-circle" size={14} color={t.muted} />
@@ -895,6 +917,20 @@ const useStyles = makeJoStyles((t) => ({
     gap: 5,
   },
   optionText: { ...f.t(12.5, 600) },
+  resume: {
+    marginTop: 12,
+    minHeight: 56,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 16,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  resumeText: { flex: 1 },
+  resumeTitle: { ...f.t(15, 600) },
+  resumeSub: { ...f.t(12), opacity: 0.9 },
   hint: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 11 },
   hintText: { ...f.t(12), color: t.muted, flex: 1 },
   headGap: { marginTop: 16 },

@@ -272,8 +272,8 @@ export function EvidenceSlot({
 }) {
   const t = useJoTheme();
   const s = useStyles();
-  // Still on-device: saved, waiting for signal to upload.
-  const queued = !!uri && !/^https?:/i.test(uri);
+  // No upload state here on purpose: the photo is saved on the phone the
+  // moment it is taken, and sending it is the app's job, not the operator's.
   return (
     <TouchableOpacity
       onPress={onPress}
@@ -295,15 +295,8 @@ export function EvidenceSlot({
             onError={onImageError}
           />
           <View style={s.slotTag}>
-            {queued ? (
-              <Bx name="bx-time-five" size={13} color={t.warn} />
-            ) : (
-              <Bx name="bx-check" size={14} color={t.ok} />
-            )}
-            <Text style={s.slotTagText}>
-              {label}
-              {queued ? " · Queued" : ""}
-            </Text>
+            <Bx name="bx-check" size={14} color={t.ok} />
+            <Text style={s.slotTagText}>{label}</Text>
           </View>
         </>
       ) : (

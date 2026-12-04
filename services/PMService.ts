@@ -70,7 +70,7 @@ const isLocalUri = (uri?: string | null) =>
 const queueAttachmentIfLocal = async (
   uri: string | null | undefined,
   folder: string,
-  entityType: "pm_instance",
+  entityType: "pm_instance" | "pm_response",
   entityId: string,
   field: string,
 ): Promise<string | null> => {
@@ -95,18 +95,30 @@ const queueAttachmentIfLocal = async (
  * pile of competing uploads. Once the queued upload has finished (and deleted
  * its local copy) the public URL is returned instead of the dead file:// path.
  */
-const resolveInstanceImage = async (
+const resolveLocalImage = async (
   uri: string | null | undefined,
   folder: string,
+  entityType: "pm_instance" | "pm_response",
   entityId: string,
   field: string,
 ): Promise<string | null> => {
   if (!uri) return null;
   if (!isLocalUri(uri)) return uri;
   const queued = await AttachmentQueueService.findByLocalUri(uri);
-  if (queued) return queued.uploaded_url || uri;
-  return queueAttachmentIfLocal(uri, folder, "pm_instance", entityId, field);
+  // Already queued: the uploaded link once it has landed, else the saved
+  // copy (the camera's own file sits in a cache the OS may purge). Not queued
+  // again even if the phone gave up on it — that is reported to the server
+  // once, and re-queueing a missing file on every autosave would only repeat it.
+  if (queued) return queued.uploaded_url || queued.local_uri;
+  return queueAttachmentIfLocal(uri, folder, entityType, entityId, field);
 };
+
+const resolveInstanceImage = (
+  uri: string | null | undefined,
+  folder: string,
+  entityId: string,
+  field: string,
+) => resolveLocalImage(uri, folder, "pm_instance", entityId, field);
 
 const INSTANCE_IMAGE_FIELDS = ["before_image", "after_image", "client_sign"] as const;
 
@@ -744,8 +756,21 @@ const PMService = {
           updated_at: r.updated_at ? new Date(r.updated_at).getTime() : Date.now(),
         }));
         
-        if (records.length > 0) {
-          await cacheManager.write("pm_responses", records);
+        // A task photo still waiting on the phone isn't on the server yet;
+        // the server's empty value must not replace it, or the photo drops
+        // off the screen (and the next save would send the blank).
+        const local = await this.getResponsesForInstance(instanceId);
+        const pendingPhoto = new Map(
+          local
+            .filter((l) => isLocalUri(l.image_url))
+            .map((l) => [l.checklist_item_id, l.image_url as string]),
+        );
+        const merged = records.map((r: any) => {
+          const onPhone = pendingPhoto.get(r.checklist_item_id);
+          return !r.image_url && onPhone ? { ...r, image_url: onPhone } : r;
+        });
+        if (merged.length > 0) {
+          await cacheManager.write("pm_responses", merged);
 
           // Reconcile orphans: the server is authoritative for an instance's
           // response set. When a checklist is deleted and recreated, responses
@@ -788,7 +813,7 @@ const PMService = {
               ),
             );
         }
-        return records;
+        return merged;
       }
       return [];
     } catch (error) {
@@ -813,23 +838,33 @@ const PMService = {
     // local cache shows Completed while the server still says In-progress.
     const previousStatus = localInstance?.status ?? null;
     const previousCompletedOn = localInstance?.completed_on ?? null;
+    /** A task photo in this save is waiting on the phone to upload. */
+    let photoQueued = false;
 
     for (const data of responses) {
       if (data.response_value === undefined) continue;
       
       const [existing] = await db.select().from(pmResponses).where(and(eq(pmResponses.instance_id, instanceServerId), eq(pmResponses.checklist_item_id, data.checklist_item_id)));
       
-      let responseId = existing?.id;
+      const responseId = existing?.id ?? uuidv4();
+      // A task photo still on the phone (taken offline, or its upload failed)
+      // goes through the upload queue, which sends its link once it lands.
+      // It used to be sent as the phone's own file path, which the web can
+      // never show (hundreds of answers on the server hold one).
+      const imageUrl = await resolveLocalImage(
+        data.image_url, "pm-checklists", "pm_response", responseId, "image_url",
+      );
+      if (isLocalUri(imageUrl)) photoQueued = true;
+      const row = { ...data, image_url: imageUrl };
       if (existing) {
-        await db.update(pmResponses).set({ ...data, updated_at: Date.now() }).where(eq(pmResponses.id, existing.id));
+        await db.update(pmResponses).set({ ...row, updated_at: Date.now() }).where(eq(pmResponses.id, existing.id));
       } else {
-        responseId = uuidv4();
-        await db.insert(pmResponses).values({ 
-          id: responseId, 
-          instance_id: instanceServerId, 
-          ...data, 
-          created_at: Date.now(), 
-          updated_at: Date.now() 
+        await db.insert(pmResponses).values({
+          id: responseId,
+          instance_id: instanceServerId,
+          ...row,
+          created_at: Date.now(),
+          updated_at: Date.now()
         });
       }
 
@@ -844,7 +879,9 @@ const PMService = {
           checklist_id: data.checklist_item_id, // Map checklist_item_id -> checklist_id for backend
           response_value: data.response_value,
           remarks: data.remarks,
-          image_url: data.image_url,
+          // Left out while the photo is on the phone, so the server keeps
+          // what it has; the upload queue sends the link.
+          ...(isLocalUri(imageUrl) ? {} : { image_url: imageUrl }),
           readings: data.readings,
         }),
         created_at: Date.now(),
@@ -1058,7 +1095,8 @@ const PMService = {
 
     // A photo still on-device has an upload waiting in the queue — start it
     // once this save's own PUT has gone out (not alongside it).
-    const hasQueuedPhoto = [beforeImage, afterImage, clientSign].some(isLocalUri);
+    const hasQueuedPhoto =
+      photoQueued || [beforeImage, afterImage, clientSign].some(isLocalUri);
 
     if (options?.awaitNetwork === false) {
       // Fire-and-forget. Rejections from PMCompletionBlockedError surface as

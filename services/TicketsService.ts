@@ -14,10 +14,22 @@ import { StorageService } from "./StorageService";
 import { AttachmentQueueService } from "./AttachmentQueueService";
 import cacheManager from "./CacheManager";
 import { slaDueFromMs, slaDueToMs } from "@/utils/ticketSla";
+import { resumeStatusAfterChange } from "@/utils/ticketResume";
 
 import { API_BASE_URL } from "../constants/api";
 
 const BACKEND_URL = API_BASE_URL;
+
+/**
+ * What the screen knows about a ticket that the local `tickets` table doesn't
+ * hold. Used only for the local write, never sent to the server. `respondedAt`
+ * decides where Resume goes for a ticket entering No Access from a status
+ * other than Open/In progress (legacy Waiting or Hold), the same way the server
+ * decides it (see deriveResumeStatus).
+ */
+export interface TicketLocalContext {
+  respondedAt?: string | null;
+}
 
 const parseCreatedAtMs = (value: unknown) => {
   if (typeof value === "number") return value;
@@ -134,6 +146,8 @@ export interface Ticket {
   sla?: string | null;
   /** Next SLA deadline (ISO) while a clock is still running. */
   sla_due_at?: string | null;
+  /** While in No Access: the status Resume goes back to ("Open" | "Inprogress"). Null otherwise. */
+  resume_status?: string | null;
 }
 
 interface AssetsPagination {
@@ -266,6 +280,7 @@ export const TicketsService = {
               after_temp: t.after_temp,
               sla: t.sla ?? null,
               sla_due_at: slaDueFromMs(t.sla_due_at) ?? null,
+              resume_status: t.resume_status ?? null,
             }))
             .sort((a, b) => {
               const pA = priorityOrder[a.priority || ""] || 4;
@@ -337,6 +352,7 @@ export const TicketsService = {
           after_temp: t.after_temp ?? null,
           sla: t.sla ?? null,
           sla_due_at: slaDueToMs(t.sla_due_at),
+          resume_status: t.resume_status ?? null,
           created_at: t.created_at ? new Date(t.created_at).getTime() : Date.now(),
           updated_at: Date.now(),
         }));
@@ -388,7 +404,12 @@ export const TicketsService = {
    * Update ticket status and remarks
    * Updates both the offline queue AND the local ticket via Drizzle/SQLite
    */
-  async updateStatus(id: string, status: string, remarks?: string) {
+  async updateStatus(
+    id: string,
+    status: string,
+    remarks?: string,
+    local: TicketLocalContext = {},
+  ) {
     try {
       let serverId = id;
 
@@ -405,6 +426,8 @@ export const TicketsService = {
 
         const updateFields: Record<string, any> = { status };
         if (remarks !== undefined) updateFields.description = remarks;
+        const resume = resumeStatusAfterChange(localTicket.status, status, local.respondedAt);
+        if (resume !== undefined) updateFields.resume_status = resume;
 
         await db
           .update(tickets)
@@ -461,7 +484,7 @@ export const TicketsService = {
    * Update ticket details (Area/Asset, Category, Status)
    * Updates both the offline queue AND the local ticket via Drizzle/SQLite
    */
-  async updateTicket(id: string, data: any) {
+  async updateTicket(id: string, data: any, local: TicketLocalContext = {}) {
     try {
       let serverId = id;
 
@@ -476,7 +499,16 @@ export const TicketsService = {
         serverId = localTicket.id;
 
         const updateFields: Record<string, any> = {};
-        if (data.status !== undefined) updateFields.status = data.status;
+        if (data.status !== undefined) {
+          updateFields.status = data.status;
+          // Entering No Access remembers where Resume goes back to; leaving clears it.
+          const resume = resumeStatusAfterChange(
+            localTicket.status,
+            data.status,
+            data.responded_at ?? local.respondedAt,
+          );
+          if (resume !== undefined) updateFields.resume_status = resume;
+        }
         if (data.internal_remarks !== undefined) updateFields.description = data.internal_remarks;
         if (data.area_asset !== undefined) updateFields.area = data.area_asset;
         if (data.category !== undefined) updateFields.category = data.category;

@@ -20,7 +20,10 @@ import { SiteLogService, submitChillerReading } from "@/services/SiteLogService"
 import { formatAssignee, operatorLabel } from "@/utils/assignee";
 import AssetService from "@/services/AssetService";
 import AttendanceService from "@/services/AttendanceService";
+import { siteResolver } from "@/services/SiteResolver";
+import { chillerInitialSite } from "@/utils/siteLogTypes";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/contexts/PermissionsContext";
 import { useAttendanceGate } from "@/contexts/AttendanceGateContext";
 import { LogImagePicker } from "@/components/sitelogs/LogImagePicker";
 import { SignatureSheet } from "@/components/sitelogs/SignatureSheet";
@@ -129,7 +132,20 @@ function ChillerEntryContent() {
     attachment: "",
     signature: "",
   });
-  const [selectedSite, setSelectedSite] = useState(initialSiteCode);
+  // Opened with a site whose project type has the Chiller log off (by
+  // default JoulePays, spec 0002 AC-57), the screen starts with no site picked.
+  // Before the saved Pages by Project Type are in (a cold start or a deep
+  // link) this reads the defaults, which turn the Chiller log off at every
+  // JoulePays site, so the rule is applied again once they land (below), as
+  // useSelectedPageOn waits for them.
+  const { projectTypePages, projectTypePagesReady } = usePermissions();
+  const [siteAtOpen] = useState(() =>
+    chillerInitialSite(initialSiteCode, siteResolver.getSites(), projectTypePages),
+  );
+  const [selectedSite, setSelectedSite] = useState(siteAtOpen);
+  const [siteRuleSettled, setSiteRuleSettled] = useState(projectTypePagesReady);
+  // The operator chose a site in the picker: the late rule leaves it alone.
+  const [sitePicked, setSitePicked] = useState(false);
   const [sites, setSites] = useState<SelectOption[]>([]);
   const [loadingSites, setLoadingSites] = useState(false);
 
@@ -176,6 +192,16 @@ function ChillerEntryContent() {
     params.id ||
     "") as string;
   const isEditMode = !!targetId;
+
+  // The saved settings have just landed: apply the opening-site rule again,
+  // once, with them. Never over a site picked since, or in edit mode (the
+  // reading being edited sets its own site).
+  if (projectTypePagesReady && !siteRuleSettled) {
+    setSiteRuleSettled(true);
+    if (!isEditMode && !sitePicked && selectedSite === siteAtOpen) {
+      setSelectedSite(chillerInitialSite(initialSiteCode, siteResolver.getSites(), projectTypePages));
+    }
+  }
 
   // Mandatory technical fields. Comp. Suction, Motor Temp, Oil Pressure and
   // Oil Diff are intentionally NOT mandatory — operators may legitimately
@@ -622,6 +648,10 @@ function ChillerEntryContent() {
         signature,
       });
 
+      if (outcome.state === "rejected" && outcome.duplicate) {
+        Alert.alert("Reading time already used", outcome.message);
+        return;
+      }
       if (outcome.state === "rejected") {
         Alert.alert(
           outcome.forbidden ? "No access to this log type" : "Couldn't upload",
@@ -958,6 +988,7 @@ function ChillerEntryContent() {
         searchPlaceholder="Search sites"
         onClose={() => setPicker(null)}
         onPick={(val) => {
+          setSitePicked(true);
           setSelectedSite(val);
           updateField("chillerId", ""); // Clear selection when site changes
         }}
