@@ -43,6 +43,7 @@ import {
   isFlagged,
   logDateKey,
   safeTime,
+  alreadyCheckedInMessage,
 } from "@/components/attendance/lib";
 import { askContinueDay, hasEndedSessionToday } from "@/components/attendance/continueDayPrompt";
 
@@ -622,43 +623,31 @@ export default function AttendancePage() {
           markGatePunchedIn();
           refreshAttendanceGate();
           router.replace("/(tabs)/dashboard");
+        } else if (res.requiresCheckout && res.data) {
+          // This phone was behind the server: show the session that is open.
+          setTodayAttendance(res.data);
+          setIsSiteModalVisible(false);
+          pendingPunchCoordsRef.current = null;
+          fetchData();
+          markGatePunchedIn();
+          refreshAttendanceGate();
+          Alert.alert("Already checked in", alreadyCheckedInMessage(res.data));
         } else {
           setTodayAttendance(resumeSession ?? null);
-
-          if ((res as any).requiresCheckout) {
-            Alert.alert(
-              "Checkout Required",
-              res.error ||
-                "Please check out from your current session before checking in again.",
-              [
-                { text: "Cancel", style: "cancel" },
-                {
-                  text: "Checkout Now",
-                  onPress: () => {
-                    if ((res as any).data) {
-                      setTodayAttendance((res as any).data);
-                      setTimeout(() => handleCheckOutPress(), 500);
-                    }
-                  },
-                },
-              ],
-            );
-          } else {
-            const ext = res as any;
-            const msg = formatLocationFailureMessage(
-              ext.error || "Check-in failed",
-              ext.userLocation,
-              ext.nearestSite,
-            );
-            Alert.alert("Failed", msg);
-          }
+          const ext = res as any;
+          const msg = formatLocationFailureMessage(
+            ext.error || "Check-in failed",
+            ext.userLocation,
+            ext.nearestSite,
+          );
+          Alert.alert("Failed", msg);
         }
       } catch (error: any) {
         setTodayAttendance(resumeSession ?? null);
         Alert.alert("Error", error.message);
       }
     },
-    [userId, fetchData, handleCheckOutPress, refreshAttendanceGate, markGatePunchedIn],
+    [userId, fetchData, refreshAttendanceGate, markGatePunchedIn],
   );
 
   const handleCheckInPress = useCallback(async () => {

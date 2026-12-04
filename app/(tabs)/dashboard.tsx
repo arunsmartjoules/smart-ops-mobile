@@ -33,6 +33,7 @@ import AttendanceService, {
 } from "@/services/AttendanceService";
 import { isJouleCoolSite } from "@/services/SiteResolver";
 import { askContinueDay, hasEndedSessionToday } from "@/components/attendance/continueDayPrompt";
+import { alreadyCheckedInMessage } from "@/components/attendance/lib";
 import HomeDashboardService, {
   type EfficiencyReading,
   type HomeSla,
@@ -348,21 +349,26 @@ export default function Dashboard() {
     if (!userId) return;
     setCurrentTime(new Date());
     try {
-      // Cached first for an instant render.
-      const localSiteRows = await db
-        .select()
-        .from(userSites)
-        .where(eq(userSites.user_id, userId))
-        .catch(() => [] as { site_code: string; site_name: string; project_type: string | null }[]);
-      // Every mapped site: a JoulePays site gets its own Home (JoulePaysHome).
-      const cachedSites: Site[] = localSiteRows.map(
-        (row: { site_code: string; site_name: string; project_type: string | null }) => ({
-          site_code: row.site_code,
-          name: row.site_name,
-          project_type: row.project_type,
-        }),
-      );
-      if (cachedSites.length > 0) setSites(cachedSites);
+      // Cached first for an instant render. Its own try: when the local database
+      // won't open, `db` is undefined and `db.select` throws before a `.catch`
+      // exists, which used to end the load before anything reached the server.
+      try {
+        const localSiteRows = await db
+          .select()
+          .from(userSites)
+          .where(eq(userSites.user_id, userId));
+        // Every mapped site: a JoulePays site gets its own Home (JoulePaysHome).
+        const cachedSites: Site[] = localSiteRows.map(
+          (row: { site_code: string; site_name: string; project_type: string | null }) => ({
+            site_code: row.site_code,
+            name: row.site_name,
+            project_type: row.project_type,
+          }),
+        );
+        if (cachedSites.length > 0) setSites(cachedSites);
+      } catch (error) {
+        logger.warn("Dashboard: saved sites unreadable, asking the server", { error });
+      }
 
       const cachedAtt = await AttendanceService.getTodayAttendance(userId).catch(() => null);
       if (cachedAtt) setTodayAttendance(cachedAtt);
@@ -535,6 +541,12 @@ export default function Dashboard() {
         );
         fetchData();
         markGatePunchedIn();
+      } else if (res.requiresCheckout && res.data) {
+        // This phone was behind the server: show the session that is open.
+        setTodayAttendance(res.data);
+        fetchData();
+        markGatePunchedIn();
+        Alert.alert("Already checked in", alreadyCheckedInMessage(res.data));
       } else {
         const ext = res as any;
         Alert.alert(

@@ -535,6 +535,8 @@ export const AttendanceService = {
     /** Server message ("Day continued." when a session was resumed). */
     message?: string;
     queued?: boolean;
+    /** Refused: a session is already open on the server; `data` is that row. */
+    requiresCheckout?: boolean;
     nearestSite?: Site;
     userLocation?: { latitude: number; longitude: number };
   }> {
@@ -567,6 +569,15 @@ export const AttendanceService = {
       );
       await cacheManager.write("attendance", [result.data]).catch(() => {});
       return result;
+    }
+
+    // The server holds an open session this phone didn't know about (stale or
+    // unreadable cache, or a punch from elsewhere). Keep the row it sent back,
+    // so the next read shows that session instead of offering Start Day again.
+    if (result.requiresCheckout && result.data) {
+      const open = normalizeAttendanceLog(result.data)!;
+      await cacheManager.write("attendance", [open]).catch(() => {});
+      return { ...result, data: open };
     }
 
     // Network failure → queue and write an optimistic local record so the user
